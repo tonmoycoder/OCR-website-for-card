@@ -34,6 +34,7 @@ Mobile-first Next.js App Router PWA for scanning Bangladeshi National ID (NID) c
 1. Push this repository to GitHub (`.env.local` and `test-fixtures/` are strictly gitignored).
 2. Import the repository in [Vercel](https://vercel.com/new).
 3. Under **Environment Variables**, add:
-   - `GEMINI_API_KEY` = your Gemini API key
+   - `GEMINI_API_KEYS` = comma-separated Gemini API keys for automatic free-tier quota rotation (or single `GEMINI_API_KEY`)
+   - `OCR_SPACE_API_KEY` = *(optional)* free cloud OCR backup key (`ocr.space`)
    - `APP_ACCESS_PIN` = *(optional)* 4-digit PIN to lock scanner access
 4. Deploy.

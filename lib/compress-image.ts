@@ -8,15 +8,15 @@ export interface CropAreaPixels {
 export interface ProcessedImageResult {
   blob: Blob;
   previewUrl: string;
-  mimeType: 'image/webp' | 'image/jpeg';
+  mimeType: 'image/jpeg';
   width: number;
   height: number;
   sizeBytes: number;
 }
 
-const MAX_DIMENSION = 1280;
-const INITIAL_QUALITY = 0.80;
-const TARGET_MAX_BYTES = 180 * 1024; // Keep strictly under 200KB (aiming 80-150KB)
+const MAX_DIMENSION = 1500;
+const JPEG_QUALITY = 0.88;
+const SOFT_MAX_BYTES = 450 * 1024; // Target 180KB-380KB; step down gently only if huge
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -35,30 +35,17 @@ function getRotatedSize(width: number, height: number, rotationDeg: number) {
   };
 }
 
-function canvasToBlobWithFallback(
-  canvas: HTMLCanvasElement,
-  quality: number
-): Promise<{ blob: Blob; mimeType: 'image/webp' | 'image/jpeg' }> {
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
   return new Promise((resolve, reject) => {
     canvas.toBlob(
-      (webpBlob) => {
-        if (webpBlob && webpBlob.type === 'image/webp') {
-          resolve({ blob: webpBlob, mimeType: 'image/webp' });
+      (jpegBlob) => {
+        if (!jpegBlob) {
+          reject(new Error('ছবি কম্প্রেস করতে সমস্যা হয়েছে।'));
           return;
         }
-        canvas.toBlob(
-          (jpegBlob) => {
-            if (!jpegBlob) {
-              reject(new Error('ছবি কম্প্রেস করতে সমস্যা হয়েছে।'));
-              return;
-            }
-            resolve({ blob: jpegBlob, mimeType: 'image/jpeg' });
-          },
-          'image/jpeg',
-          quality
-        );
+        resolve(jpegBlob);
       },
-      'image/webp',
+      'image/jpeg',
       quality
     );
   });
@@ -73,7 +60,7 @@ export async function processImageForScan(
   const normalizedRotation = ((rotation % 360) + 360) % 360;
   const rotatedBox = getRotatedSize(img.naturalWidth, img.naturalHeight, normalizedRotation);
 
-  // Step 1: Draw rotated source image
+  // Step 1: Draw rotated source image with high-quality smoothing
   const rotCanvas = document.createElement('canvas');
   rotCanvas.width = Math.round(rotatedBox.width);
   rotCanvas.height = Math.round(rotatedBox.height);
@@ -84,11 +71,13 @@ export async function processImageForScan(
 
   rotCtx.fillStyle = '#ffffff';
   rotCtx.fillRect(0, 0, rotCanvas.width, rotCanvas.height);
+  rotCtx.imageSmoothingEnabled = true;
+  rotCtx.imageSmoothingQuality = 'high';
   rotCtx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
   rotCtx.rotate((normalizedRotation * Math.PI) / 180);
   rotCtx.drawImage(img, -img.naturalWidth / 2, -img.naturalHeight / 2);
 
-  // Step 2: Determine crop area on rotated image
+  // Step 2: Determine crop area on rotated image (keep full borders unless user cropped)
   const sx = cropArea ? Math.max(0, Math.round(cropArea.x)) : 0;
   const sy = cropArea ? Math.max(0, Math.round(cropArea.y)) : 0;
   const sw = cropArea
@@ -98,8 +87,9 @@ export async function processImageForScan(
     ? Math.min(rotCanvas.height - sy, Math.round(cropArea.height))
     : rotCanvas.height;
 
-  // Step 3: Scale down to <= 1150px on longest side
-  const scale = Math.min(1, MAX_DIMENSION / Math.max(sw, sh));
+  // Step 3: Scale down only if longer than 1500px (never below 1400px for large docs)
+  const longestSide = Math.max(sw, sh);
+  const scale = longestSide > MAX_DIMENSION ? MAX_DIMENSION / longestSide : 1;
   const outWidth = Math.max(1, Math.round(sw * scale));
   const outHeight = Math.max(1, Math.round(sh * scale));
 
@@ -112,22 +102,24 @@ export async function processImageForScan(
   }
   outCtx.fillStyle = '#ffffff';
   outCtx.fillRect(0, 0, outWidth, outHeight);
+  outCtx.imageSmoothingEnabled = true;
+  outCtx.imageSmoothingQuality = 'high';
   outCtx.drawImage(rotCanvas, sx, sy, sw, sh, 0, 0, outWidth, outHeight);
 
-  // Step 4: Export WebP (fallback JPEG) at quality 0.76, stepping down only if > 180KB
-  let quality = INITIAL_QUALITY;
-  let result = await canvasToBlobWithFallback(outCanvas, quality);
-  while (result.blob.size > TARGET_MAX_BYTES && quality > 0.5) {
-    quality = Math.max(0.5, Number((quality - 0.1).toFixed(2)));
-    result = await canvasToBlobWithFallback(outCanvas, quality);
+  // Step 4: Export crisp JPEG at quality 0.88 (target 180KB-380KB, never over-compressed WebP)
+  let quality = JPEG_QUALITY;
+  let blob = await canvasToJpegBlob(outCanvas, quality);
+  while (blob.size > SOFT_MAX_BYTES && quality > 0.76) {
+    quality = Math.max(0.76, Number((quality - 0.04).toFixed(2)));
+    blob = await canvasToJpegBlob(outCanvas, quality);
   }
 
   return {
-    blob: result.blob,
-    previewUrl: URL.createObjectURL(result.blob),
-    mimeType: result.mimeType,
+    blob,
+    previewUrl: URL.createObjectURL(blob),
+    mimeType: 'image/jpeg',
     width: outWidth,
     height: outHeight,
-    sizeBytes: result.blob.size,
+    sizeBytes: blob.size,
   };
 }

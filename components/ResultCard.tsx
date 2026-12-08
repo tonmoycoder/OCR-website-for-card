@@ -175,7 +175,7 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
   ];
 
   return (
-    <div className="space-y-3 pb-24">
+    <div className="space-y-3 pb-28">
       {/* Header badge */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
         <span

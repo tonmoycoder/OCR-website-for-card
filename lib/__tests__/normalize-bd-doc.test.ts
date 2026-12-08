@@ -6,6 +6,8 @@ import {
   normalizeIdNumber,
   toEnglishDigits,
 } from '../normalize-bd-doc';
+import { classifyProviderError, parseGeminiJsonSafe } from '../ai-provider';
+import { parseOfflineOcrText } from '../offline-ocr';
 
 describe('toEnglishDigits', () => {
   it('converts Bangla digits to English digits', () => {
@@ -27,6 +29,7 @@ describe('cleanNameField', () => {
 describe('normalizeIdNumber', () => {
   it('removes spaces, pipes, and hyphens and converts Bangla digits', () => {
     expect(normalizeIdNumber('375 128 1308')).toBe('3751281308');
+    expect(normalizeIdNumber('২ ০ ১ ৫ ১ ৮ ১ ২ ৩ ২ ৩ ১ ০ ২ ৭ ৮ ৫')).toBe('20151812323102785');
     expect(normalizeIdNumber('২|০|১|৫|১|৮|১|২|৩|২|৩|১|০|২|৭|৮|৫')).toBe('20151812323102785');
     expect(normalizeIdNumber('২০১০১৮১২৩২৩১০৪৪৭৯')).toBe('20101812323104479');
   });
@@ -57,8 +60,8 @@ describe('normalizeExtractedData', () => {
       isEnglishNameGenerated: false,
       fatherName: 'পিতা: চাঁদ আলী মন্ডল',
       motherName: 'মাতা: খোদেজা খাতুন',
-      dob: '12 Jul 1953',
-      idNumber: '195 138 6794',
+      dob: '10 Jun 1971',
+      idNumber: '375 128 1308',
     });
 
     expect(res).toEqual({
@@ -68,8 +71,8 @@ describe('normalizeExtractedData', () => {
       isEnglishNameGenerated: false,
       fatherName: 'চাঁদ আলী মন্ডল',
       motherName: 'খোদেজা খাতুন',
-      dob: '12/07/1953',
-      idNumber: '1951386794',
+      dob: '10/06/1971',
+      idNumber: '3751281308',
       warnings: [],
     });
   });
@@ -82,13 +85,13 @@ describe('normalizeExtractedData', () => {
       isEnglishNameGenerated: false,
       fatherName: 'মো: রাসেল মিয়া',
       motherName: 'মোছাঃ লাবনী খাতুন',
-      dob: '02/08/2024',
-      idNumber: '20241812323135866',
+      dob: '21/06/2014',
+      idNumber: '20141812323135866',
     });
 
     expect(res.warnings).toEqual([]);
-    expect(res.dob).toBe('02/08/2024');
-    expect(res.idNumber).toBe('20241812323135866');
+    expect(res.dob).toBe('21/06/2014');
+    expect(res.idNumber).toBe('20141812323135866');
   });
 
   it('normalizes an Old Boxed Bangla BRC extraction and preserves generated flag', () => {
@@ -99,13 +102,13 @@ describe('normalizeExtractedData', () => {
       isEnglishNameGenerated: true,
       fatherName: 'পিতার নাম: মোঃ জহির আলম',
       motherName: 'মাতার নাম: মোছাঃ ফরিদা পারভীন',
-      dob: '২২ | ০৫ | ২০১১',
-      idNumber: '২|০|১|১|১|৮|১|২|৩|২|৩|১|০|৩|৪|৭|৭',
+      dob: '২৩ | ০১ | ২০১৫',
+      idNumber: '২ ০ ১ ৫ ১ ৮ ১ ২ ৩ ২ ৩ ১ ০ ২ ৭ ৮ ৫',
     });
 
     expect(res.warnings).toEqual([]);
-    expect(res.idNumber).toBe('20111812323103477');
-    expect(res.dob).toBe('22/05/2011');
+    expect(res.idNumber).toBe('20151812323102785');
+    expect(res.dob).toBe('23/01/2015');
     expect(res.isEnglishNameGenerated).toBe(true);
   });
 
@@ -140,5 +143,42 @@ describe('normalizeExtractedData', () => {
       idNumber: '1234567890',
     });
     expect(badDob.warnings.some((w) => w.includes('জন্ম তারিখ'))).toBe(true);
+  });
+});
+
+describe('API error classification and truncated JSON recovery', () => {
+  it('classifies 429 quota and 401 invalid key errors accurately', () => {
+    const quota = classifyProviderError({ status: 429, message: 'RESOURCE_EXHAUSTED: Quota exceeded' });
+    expect(quota.kind).toBe('quota');
+    expect(quota.status).toBe(429);
+
+    const auth = classifyProviderError({ status: 401, message: 'API_KEY_INVALID' });
+    expect(auth.kind).toBe('auth');
+    expect(auth.status).toBe(401);
+  });
+
+  it('recovers fields from truncated JSON output', () => {
+    const truncated =
+      '```json\n{"documentType":"NID","banglaName":"মোঃ বদর উদ্দিন","englishName":"MD BADUR UDDIN","isEnglishNameGenerated":false,"fatherName":"চাঁদ আলী মন্ডল","dob":"12/07/1953","idNumber":"1951386794';
+    const parsed = parseGeminiJsonSafe(truncated);
+    expect(parsed.documentType).toBe('NID');
+    expect(parsed.banglaName).toBe('মোঃ বদর উদ্দিন');
+    expect(parsed.englishName).toBe('MD BADUR UDDIN');
+    expect(parsed.idNumber).toBe('1951386794');
+    expect(parsed.dob).toBe('12/07/1953');
+  });
+
+  it('parses offline Tesseract raw text into structured NID fields', () => {
+    const raw = `Government of the People's Republic of Bangladesh
+National ID Card
+নাম: মোঃ বদর উদ্দিন
+Name: MD BADUR UDDIN
+Date of Birth: 12 Jul 1953
+NID No. 195 138 6794`;
+    const parsed = parseOfflineOcrText(raw, true);
+    expect(parsed.englishName).toBe('MD BADUR UDDIN');
+    expect(parsed.dob).toBe('12/07/1953');
+    expect(parsed.idNumber).toBe('1951386794');
+    expect(parsed.warnings.length).toBeGreaterThan(0);
   });
 });

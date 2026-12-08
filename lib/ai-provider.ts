@@ -1,7 +1,12 @@
 import { GoogleGenAI } from '@google/genai';
 import { z } from 'zod';
 import { BD_DOC_JSON_SCHEMA, BD_DOC_SYSTEM_INSTRUCTION } from './gemini-schema';
-import { normalizeExtractedData, type ExtractedPersonData } from './normalize-bd-doc';
+import {
+  normalizeDob,
+  normalizeExtractedData,
+  normalizeIdNumber,
+  type ExtractedPersonData,
+} from './normalize-bd-doc';
 
 const RawExtractionSchema = z.object({
   documentType: z
@@ -17,66 +22,203 @@ const RawExtractionSchema = z.object({
 });
 
 export type RawExtractionResult = z.infer<typeof RawExtractionSchema>;
-export type ScanPassUsed = 'fast' | 'accurate-retry' | 'fallback';
+
+export type ApiErrorCode =
+  | 'INVALID_KEY'
+  | 'QUOTA_EXCEEDED'
+  | 'UPSTREAM_BUSY'
+  | 'UNREADABLE'
+  | 'PARSE_ERROR'
+  | 'MISSING_KEY'
+  | 'BAD_REQUEST'
+  | 'UNAUTHORIZED';
 
 export interface ScanExtractionResult {
   data: ExtractedPersonData;
   meta: {
     elapsedMs: number;
-    passUsed: ScanPassUsed;
     modelUsed: string;
+    keyIndexUsed: number;
+    deepScan: boolean;
   };
 }
 
 export class AiProviderError extends Error {
   public readonly statusCode: number;
+  public readonly code: ApiErrorCode;
+  public readonly debug: string;
 
-  constructor(message: string, statusCode = 500) {
+  constructor(
+    message: string,
+    statusCode: number,
+    code: ApiErrorCode,
+    debug = ''
+  ) {
     super(message);
     this.name = 'AiProviderError';
     this.statusCode = statusCode;
+    this.code = code;
+    this.debug = debug;
   }
 }
 
-function isTransientStatus(err: unknown): boolean {
+// Non-deprecated Gemini models verified against @google/genai v3.8+
+const FAST_MODEL_CASCADE = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+] as const;
+
+const DEEP_MODEL_CASCADE = [
+  'gemini-4-hydrogen',
+  'gemini-3.5-flash-lite',
+] as const;
+
+export function collectGeminiKeys(): string[] {
+  const multi = (process.env.GEMINI_API_KEYS ?? '')
+    .split(',')
+    .map((k) => k.trim())
+    .filter(Boolean);
+  const single = (process.env.GEMINI_API_KEY ?? '').trim();
+  if (single && !multi.includes(single)) {
+    multi.push(single);
+  }
+  return multi;
+}
+
+export function classifyProviderError(err: unknown): {
+  status: number;
+  kind: 'auth' | 'quota' | 'transient' | 'not_found' | 'parse' | 'other';
+  detail: string;
+} {
   const status =
     typeof err === 'object' && err !== null && 'status' in err
       ? Number((err as { status?: unknown }).status)
-      : NaN;
-  if ([408, 429, 500, 502, 503, 504].includes(status)) return true;
-  const msg = err instanceof Error ? err.message.toLowerCase() : '';
-  return (
+      : err instanceof AiProviderError
+        ? err.statusCode
+        : 0;
+
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const msg = rawMsg.toLowerCase();
+  const detail = rawMsg.replace(/\s+/g, ' ').slice(0, 260);
+
+  if (
+    status === 401 ||
+    status === 403 ||
+    msg.includes('api_key_invalid') ||
+    msg.includes('api key not valid') ||
+    msg.includes('permission_denied')
+  ) {
+    return { status: 401, kind: 'auth', detail };
+  }
+
+  if (
+    status === 429 ||
+    msg.includes('resource_exhausted') ||
+    msg.includes('rate limit') ||
+    msg.includes('quota')
+  ) {
+    return { status: 429, kind: 'quota', detail };
+  }
+
+  if (status === 404 || msg.includes('not found') || msg.includes('no longer available')) {
+    return { status: 404, kind: 'not_found', detail };
+  }
+
+  if (
+    [408, 500, 502, 503, 504].includes(status) ||
     msg.includes('503') ||
-    msg.includes('429') ||
+    msg.includes('high demand') ||
     msg.includes('timeout') ||
     msg.includes('aborted') ||
-    msg.includes('high demand') ||
-    msg.includes('rate limit') ||
     msg.includes('temporarily unavailable')
-  );
+  ) {
+    return { status: status || 503, kind: 'transient', detail };
+  }
+
+  if (err instanceof AiProviderError && err.code === 'PARSE_ERROR') {
+    return { status: 502, kind: 'parse', detail: err.debug || detail };
+  }
+
+  return { status: status || 500, kind: 'other', detail };
 }
 
-function parseJsonSafe(rawText: string): RawExtractionResult {
-  const trimmed = rawText.trim();
-  const withoutFences = trimmed
+/**
+ * Parses model JSON output safely, recovering from markdown fences or minor truncation.
+ */
+export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
+  const cleaned = rawText
+    .trim()
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
 
-  const parsed = JSON.parse(withoutFences);
-  return RawExtractionSchema.parse(parsed);
+  try {
+    return RawExtractionSchema.parse(JSON.parse(cleaned));
+  } catch {
+    // Attempt recovery if JSON was truncated mid-stream or wrapped with extra prose
+    const start = cleaned.indexOf('{');
+    if (start >= 0) {
+      let candidate = cleaned.slice(start);
+      const end = candidate.lastIndexOf('}');
+      if (end > 0) {
+        candidate = candidate.slice(0, end + 1);
+      } else {
+        // Close open string/object if truncated
+        const quoteCount = (candidate.match(/(?<!\\)"/g) || []).length;
+        if (quoteCount % 2 === 1) candidate += '"';
+        candidate = candidate.replace(/,\s*$/, '') + '}';
+      }
+      try {
+        return RawExtractionSchema.parse(JSON.parse(candidate));
+      } catch {
+        // Fallback: regex extract any completed string fields from truncated JSON
+        const pick = (key: string) => {
+          const m = cleaned.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`));
+          return m ? m[1] : '';
+        };
+        const recovered: Record<string, unknown> = {
+          documentType: ['NID', 'BIRTH_CERT_DIGITAL', 'BIRTH_CERT_OLD', 'UNKNOWN'].includes(
+            pick('documentType')
+          )
+            ? pick('documentType')
+            : 'UNKNOWN',
+          banglaName: pick('banglaName'),
+          englishName: pick('englishName'),
+          isEnglishNameGenerated: /"isEnglishNameGenerated"\s*:\s*true/.test(cleaned),
+          fatherName: pick('fatherName'),
+          motherName: pick('motherName'),
+          dob: pick('dob'),
+          idNumber: pick('idNumber'),
+        };
+        if (
+          recovered.banglaName ||
+          recovered.englishName ||
+          recovered.idNumber ||
+          recovered.dob
+        ) {
+          return RawExtractionSchema.parse(recovered);
+        }
+      }
+    }
+    throw new AiProviderError(
+      'AI থেকে প্রাপ্ত তথ্য সঠিকভাবে পড়া যায়নি (JSON ত্রুটি)।',
+      502,
+      'PARSE_ERROR',
+      cleaned.slice(0, 220)
+    );
+  }
 }
 
-async function runGeminiPass(
+async function runGeminiInteraction(
   apiKey: string,
   model: string,
   base64Image: string,
   mimeType: string,
-  thinkingLevel: 'low' | 'medium',
-  highResolution: boolean,
-  timeoutMs: number
+  deepScan: boolean
 ): Promise<RawExtractionResult> {
   const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
+  const thinkingLevel = deepScan ? 'medium' : 'low';
+  const timeoutMs = deepScan ? 18000 : 12000;
 
   const interaction = await ai.interactions.create(
     {
@@ -85,6 +227,8 @@ async function runGeminiPass(
       system_instruction: BD_DOC_SYSTEM_INSTRUCTION,
       generation_config: {
         thinking_level: thinkingLevel,
+        // Use >=32768 to prevent Bengali UTF-8 + thinking token truncation
+        max_output_tokens: 32768,
       },
       input: [
         {
@@ -95,7 +239,7 @@ async function runGeminiPass(
           type: 'image',
           data: base64Image,
           mime_type: mimeType,
-          ...(highResolution ? { resolution: 'high' as const } : {}),
+          ...(deepScan ? { resolution: 'high' as const } : {}),
         },
       ],
       response_format: {
@@ -109,24 +253,81 @@ async function runGeminiPass(
 
   const text = interaction.output_text;
   if (!text) {
-    throw new AiProviderError('ডকুমেন্ট থেকে কোনো টেক্সট পাওয়া যায়নি।', 422);
+    throw new AiProviderError(
+      'ডকুমেন্ট থেকে কোনো টেক্সট পাওয়া যায়নি।',
+      422,
+      'UNREADABLE',
+      `${model}: empty output_text`
+    );
   }
 
-  return parseJsonSafe(text);
+  return parseGeminiJsonSafe(text);
+}
+
+async function runOcrSpaceBackup(
+  base64Image: string,
+  mimeType: string
+): Promise<RawExtractionResult | null> {
+  const ocrKey = process.env.OCR_SPACE_API_KEY?.trim();
+  if (!ocrKey) return null;
+
+  const form = new FormData();
+  form.append('apikey', ocrKey);
+  form.append('OCREngine', '2');
+  form.append('language', 'eng');
+  form.append('base64Image', `data:${mimeType};base64,${base64Image}`);
+
+  const res = await fetch('https://api.ocr.space/parse/image', {
+    method: 'POST',
+    body: form,
+  });
+
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    IsErroredOnProcessing?: boolean;
+    ParsedResults?: Array<{ ParsedText?: string }>;
+  };
+  if (json.IsErroredOnProcessing) return null;
+
+  const text = json.ParsedResults?.[0]?.ParsedText ?? '';
+  if (!text.trim()) return null;
+
+  const digitsOnlyCandidates = text.match(/\b\d[\d\s]{8,20}\d\b/g) ?? [];
+  const idMatch =
+    digitsOnlyCandidates
+      .map((s) => normalizeIdNumber(s))
+      .find((d) => [10, 13, 17].includes(d.length)) ?? '';
+
+  const dobMatch =
+    text.match(
+      /\b(\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4}|\d{1,2}[\/\-.]\d{1,2}[\/\-.]\d{4})\b/i
+    )?.[1] ?? '';
+
+  const nameMatch = text.match(/Name\s*[:\-]?\s*([A-Z][A-Z.\s]{2,40})/i)?.[1]?.trim() ?? '';
+
+  if (!idMatch && !dobMatch && !nameMatch) return null;
+
+  return {
+    documentType: idMatch.length === 17 && !/^\d{3}\s/.test(text) ? 'BIRTH_CERT_DIGITAL' : 'NID',
+    banglaName: '',
+    englishName: nameMatch,
+    isEnglishNameGenerated: false,
+    fatherName: '',
+    motherName: '',
+    dob: dobMatch ? normalizeDob(dobMatch) : '',
+    idNumber: idMatch,
+  };
 }
 
 async function runOpenAiCompatibleFallback(
   base64Image: string,
   mimeType: string
-): Promise<RawExtractionResult> {
+): Promise<RawExtractionResult | null> {
   const baseUrl = process.env.FALLBACK_API_BASE_URL?.trim();
   const apiKey = process.env.FALLBACK_API_KEY?.trim();
+  if (!baseUrl || !apiKey) return null;
+
   const model = process.env.FALLBACK_MODEL?.trim() || 'gemini-4-hydrogen';
-
-  if (!baseUrl || !apiKey) {
-    throw new AiProviderError('ফলব্যাক API কনফিগার করা নেই।', 503);
-  }
-
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -137,7 +338,7 @@ async function runOpenAiCompatibleFallback(
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 320,
+      max_tokens: 1536,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: BD_DOC_SYSTEM_INSTRUCTION },
@@ -160,150 +361,158 @@ async function runOpenAiCompatibleFallback(
     }),
   });
 
-  if (!response.ok) {
-    throw new AiProviderError('ফলব্যাক সার্ভিস থেকে সাড়া পাওয়া যায়নি।', response.status);
-  }
-
+  if (!response.ok) return null;
   const json = (await response.json()) as {
     choices?: Array<{ message?: { content?: string } }>;
   };
   const content = json.choices?.[0]?.message?.content;
-  if (!content) {
-    throw new AiProviderError('ফলব্যাক সার্ভিস খালি উত্তর দিয়েছে।', 502);
-  }
+  if (!content) return null;
 
-  return parseJsonSafe(content);
-}
-
-function toFriendlyError(err: unknown): AiProviderError {
-  const status =
-    typeof err === 'object' && err !== null && 'status' in err
-      ? Number((err as { status?: unknown }).status)
-      : err instanceof AiProviderError
-        ? err.statusCode
-        : 500;
-
-  if (status === 401 || status === 403) {
-    return new AiProviderError(
-      'Gemini API কী সঠিক নয় বা অনুমতি নেই। অনুগ্রহ করে API কী যাচাই করুন।',
-      401
-    );
-  }
-  if (status === 429) {
-    return new AiProviderError(
-      'API লিমিট সাময়িকভাবে পূর্ণ হয়েছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন।',
-      429
-    );
-  }
-  if (status === 503 || status === 502 || status === 504 || status === 408) {
-    return new AiProviderError(
-      'AI সার্ভারে এখন অতিরিক্ত চাপ রয়েছে। একটু পর আবার চেষ্টা করুন।',
-      503
-    );
-  }
-  return new AiProviderError(
-    'ছবিটি স্পষ্টভাবে পড়া যায়নি। অনুগ্রহ করে পরিষ্কার ও সোজা ছবি দিয়ে আবার চেষ্টা করুন।',
-    422
-  );
+  return parseGeminiJsonSafe(content);
 }
 
 export async function extractBdDocumentWithAi(
   base64Image: string,
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
-  padZero = true
+  options: { padZero?: boolean; deepScan?: boolean } = {}
 ): Promise<ScanExtractionResult> {
   const t0 = Date.now();
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
+  const padZero = options.padZero ?? true;
+  const deepScan = options.deepScan ?? false;
+
+  const keys = collectGeminiKeys();
+  if (keys.length === 0) {
     throw new AiProviderError(
-      'সার্ভারে GEMINI_API_KEY কনফিগার করা নেই। অনুগ্রহ করে .env.local ফাইলে কী যোগ করুন।',
-      500
+      'সার্ভারে GEMINI_API_KEY বা GEMINI_API_KEYS কনফিগার করা নেই।',
+      500,
+      'MISSING_KEY',
+      'No GEMINI_API_KEY or GEMINI_API_KEYS set in server environment.'
     );
   }
 
-  // Tier 1: Ultra-Fast Pass (gemini-3.5-flash-lite with low thinking)
-  try {
-    const fastRaw = await runGeminiPass(
-      apiKey,
-      'gemini-3.5-flash-lite',
-      base64Image,
-      mimeType,
-      'low',
-      false,
-      12000
-    );
-    let normalized = normalizeExtractedData(fastRaw, padZero);
-    let passUsed: ScanPassUsed = 'fast';
-    let modelUsed = 'gemini-3.5-flash-lite';
+  const models = deepScan ? DEEP_MODEL_CASCADE : FAST_MODEL_CASCADE;
+  const failureNotes: string[] = [];
+  let sawQuota = false;
+  let sawAuthOnly = true;
 
-    // Tier 2: Auto-Verify Retry ONLY if warnings exist or critical fields are missing
-    if (normalized.warnings.length > 0 || !normalized.idNumber || !normalized.banglaName) {
-      for (const [retryModel, retryThinking, retryTimeout] of [
-        ['gemini-4-hydrogen', 'medium', 10000],
-        ['gemini-3.5-flash-lite', 'medium', 14000],
-      ] as const) {
-        try {
-          const retryRaw = await runGeminiPass(
-            apiKey,
-            retryModel,
-            base64Image,
-            mimeType,
-            retryThinking,
-            true,
-            retryTimeout
+  for (let keyIndex = 0; keyIndex < keys.length; keyIndex += 1) {
+    const apiKey = keys[keyIndex];
+
+    for (const model of models) {
+      try {
+        const raw = await runGeminiInteraction(
+          apiKey,
+          model,
+          base64Image,
+          mimeType,
+          deepScan
+        );
+        const normalized = normalizeExtractedData(raw, padZero);
+
+        const isAllCoreEmpty =
+          !normalized.banglaName &&
+          !normalized.englishName &&
+          !normalized.idNumber &&
+          !normalized.dob;
+
+        if (isAllCoreEmpty) {
+          throw new AiProviderError(
+            'ছবি থেকে নাম, জন্ম তারিখ বা আইডি নম্বর পড়া যায়নি। অনুগ্রহ করে আরও স্পষ্ট ছবি দিন অথবা অফলাইন স্ক্যান ব্যবহার করুন।',
+            422,
+            'UNREADABLE',
+            `model=${model} key#${keyIndex + 1} returned all empty core fields`
           );
-          const retryNormalized = normalizeExtractedData(retryRaw, padZero);
-          const fastScore =
-            normalized.warnings.length * 10 +
-            (normalized.idNumber ? 0 : 5) +
-            (normalized.banglaName ? 0 : 5);
-          const retryScore =
-            retryNormalized.warnings.length * 10 +
-            (retryNormalized.idNumber ? 0 : 5) +
-            (retryNormalized.banglaName ? 0 : 5);
+        }
 
-          if (retryScore <= fastScore) {
-            normalized = retryNormalized;
-            passUsed = 'accurate-retry';
-            modelUsed = retryModel;
-          }
+        return {
+          data: normalized,
+          meta: {
+            elapsedMs: Date.now() - t0,
+            modelUsed: model,
+            keyIndexUsed: keyIndex + 1,
+            deepScan,
+          },
+        };
+      } catch (err) {
+        if (err instanceof AiProviderError && err.code === 'UNREADABLE') {
+          throw err;
+        }
+        const info = classifyProviderError(err);
+        failureNotes.push(`key#${keyIndex + 1}/${model}:${info.status}(${info.detail.slice(0, 90)})`);
+
+        if (info.kind === 'auth') {
+          // Bad key: skip remaining models for this key immediately
           break;
-        } catch (retryErr) {
-          if (!isTransientStatus(retryErr)) break;
+        }
+
+        sawAuthOnly = false;
+        if (info.kind === 'quota') {
+          sawQuota = true;
         }
       }
     }
-
-    return {
-      data: normalized,
-      meta: {
-        elapsedMs: Date.now() - t0,
-        passUsed,
-        modelUsed,
-      },
-    };
-  } catch (primaryErr) {
-    // Fallback to OpenAI-compatible proxy if configured
-    if (
-      isTransientStatus(primaryErr) &&
-      process.env.FALLBACK_API_BASE_URL?.trim() &&
-      process.env.FALLBACK_API_KEY?.trim()
-    ) {
-      try {
-        const raw = await runOpenAiCompatibleFallback(base64Image, mimeType);
-        return {
-          data: normalizeExtractedData(raw, padZero),
-          meta: {
-            elapsedMs: Date.now() - t0,
-            passUsed: 'fallback',
-            modelUsed: process.env.FALLBACK_MODEL?.trim() || 'fallback',
-          },
-        };
-      } catch (fallbackErr) {
-        throw toFriendlyError(fallbackErr);
-      }
-    }
-
-    throw toFriendlyError(primaryErr);
   }
+
+  // Optional Free Cloud Backup: OCR.space
+  try {
+    const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType);
+    if (ocrBackup) {
+      return {
+        data: normalizeExtractedData(ocrBackup, padZero),
+        meta: {
+          elapsedMs: Date.now() - t0,
+          modelUsed: 'ocr-space-backup',
+          keyIndexUsed: 0,
+          deepScan: false,
+        },
+      };
+    }
+  } catch (err) {
+    failureNotes.push(`ocr-space:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
+  }
+
+  // Optional OpenAI-compatible fallback
+  try {
+    const oaiBackup = await runOpenAiCompatibleFallback(base64Image, mimeType);
+    if (oaiBackup) {
+      return {
+        data: normalizeExtractedData(oaiBackup, padZero),
+        meta: {
+          elapsedMs: Date.now() - t0,
+          modelUsed: process.env.FALLBACK_MODEL?.trim() || 'fallback',
+          keyIndexUsed: 0,
+          deepScan: false,
+        },
+      };
+    }
+  } catch (err) {
+    failureNotes.push(`oai-fallback:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
+  }
+
+  const debugSummary = failureNotes.join(' | ').slice(0, 450);
+
+  if (sawAuthOnly) {
+    throw new AiProviderError(
+      'Gemini API কী সঠিক নয় বা অনুমতি নেই। সঠিক কী সেট করুন অথবা নিচের অফলাইন স্ক্যান ব্যবহার করুন।',
+      401,
+      'INVALID_KEY',
+      debugSummary
+    );
+  }
+
+  if (sawQuota) {
+    throw new AiProviderError(
+      'ফ্রি API কোটা আপাতত শেষ হয়েছে। অনুগ্রহ করে নতুন API কী যোগ করুন অথবা নিচের "অফলাইন স্ক্যান" ব্যবহার করুন।',
+      429,
+      'QUOTA_EXCEEDED',
+      debugSummary
+    );
+  }
+
+  throw new AiProviderError(
+    'AI সার্ভার থেকে উত্তর পাওয়া যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচের "অফলাইন স্ক্যান" ব্যবহার করুন।',
+    502,
+    'UPSTREAM_BUSY',
+    debugSummary
+  );
 }
