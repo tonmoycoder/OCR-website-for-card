@@ -1,0 +1,27 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: "Inter", "Hind Siliguri", system-ui, sans-serif;
+    --font-bangla: "Hind Siliguri", "Inter", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html,
+  body {
+    max-width: 100%;
+    overflow-x: hidden;
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.font-bangla {
+  font-family: var(--font-bangla);
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
