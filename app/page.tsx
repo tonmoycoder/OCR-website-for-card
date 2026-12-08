@@ -9,6 +9,7 @@ import {
   RotateCcw,
   ScanText,
   Sun,
+  Zap,
 } from 'lucide-react';
 import { CaptureZone } from '@/components/CaptureZone';
 import { CropModal } from '@/components/CropModal';
@@ -16,7 +17,7 @@ import { HistoryDrawer, type ScanHistoryItem } from '@/components/HistoryDrawer'
 import { PinGate } from '@/components/PinGate';
 import { ResultCard } from '@/components/ResultCard';
 import { ResultSkeleton } from '@/components/ResultSkeleton';
-import type { ProcessedImageResult } from '@/lib/image-utils';
+import { processImageForScan, type ProcessedImageResult } from '@/lib/compress-image';
 import { normalizeDob, type ExtractedPersonData } from '@/lib/normalize-bd-doc';
 
 const HISTORY_STORAGE_KEY = 'bd-docscan-history-v1';
@@ -59,6 +60,12 @@ function getHistorySnapshot(): ScanHistoryItem[] {
   }
 }
 
+interface ScanMeta {
+  elapsedMs: number;
+  passUsed: 'fast' | 'accurate-retry' | 'fallback';
+  modelUsed?: string;
+}
+
 export default function HomePage() {
   const { resolvedTheme, setTheme } = useTheme();
   const mounted = useSyncExternalStore(
@@ -76,11 +83,13 @@ export default function HomePage() {
   const [pinUnlocked, setPinUnlocked] = useState(true);
 
   const [padZero, setPadZero] = useState(true);
+  const [quickScan, setQuickScan] = useState(false);
   const [pendingCropUrl, setPendingCropUrl] = useState<string | null>(null);
   const [previewInfo, setPreviewInfo] = useState<{
-    dataUrl: string;
+    previewUrl: string;
     sizeKb: number;
-    modelUsed?: string;
+    formatLabel: string;
+    meta?: ScanMeta;
   } | null>(null);
 
   const [scanning, setScanning] = useState(false);
@@ -116,22 +125,6 @@ export default function HomePage() {
     }
   }, []);
 
-  const handleImageSelected = useCallback((file: File) => {
-    setError(null);
-    const objectUrl = URL.createObjectURL(file);
-    setPendingCropUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return objectUrl;
-    });
-  }, []);
-
-  const handleCancelCrop = useCallback(() => {
-    setPendingCropUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-  }, []);
-
   const handleScanReady = useCallback(
     async (processed: ProcessedImageResult) => {
       setPendingCropUrl((prev) => {
@@ -139,27 +132,34 @@ export default function HomePage() {
         return null;
       });
 
-      setPreviewInfo({
-        dataUrl: `data:${processed.mimeType};base64,${processed.base64}`,
-        sizeKb: Math.max(1, Math.round(processed.sizeBytes / 1024)),
+      setPreviewInfo((prev) => {
+        if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+        return {
+          previewUrl: processed.previewUrl,
+          sizeKb: Math.max(1, Math.round(processed.sizeBytes / 1024)),
+          formatLabel: processed.mimeType === 'image/webp' ? 'WebP' : 'JPEG',
+        };
       });
       setScanning(true);
       setError(null);
       setResult(null);
 
+      const tClient0 = performance.now();
+
       try {
+        const formData = new FormData();
+        const ext = processed.mimeType === 'image/webp' ? 'webp' : 'jpg';
+        formData.append('image', processed.blob, `doc.${ext}`);
+        formData.append('padZero', String(padZero));
+
         const res = await fetch('/api/scan', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: processed.base64,
-            mimeType: processed.mimeType,
-            padZero,
-          }),
+          body: formData,
         });
 
         const payload = (await res.json()) as {
           data?: ExtractedPersonData;
+          meta?: ScanMeta;
           modelUsed?: string;
           error?: string;
         };
@@ -176,6 +176,7 @@ export default function HomePage() {
           return;
         }
 
+        const totalClientMs = Math.round(performance.now() - tClient0);
         const newItem: ScanHistoryItem = {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           scannedAt: new Date().toISOString(),
@@ -185,7 +186,16 @@ export default function HomePage() {
         setResult(payload.data);
         setActiveHistoryId(newItem.id);
         setPreviewInfo((prev) =>
-          prev ? { ...prev, modelUsed: payload.modelUsed } : prev
+          prev
+            ? {
+                ...prev,
+                meta: payload.meta ?? {
+                  elapsedMs: totalClientMs,
+                  passUsed: 'fast',
+                  modelUsed: payload.modelUsed,
+                },
+              }
+            : prev
         );
         persistHistory([newItem, ...history].slice(0, MAX_HISTORY_ITEMS));
       } catch {
@@ -196,6 +206,40 @@ export default function HomePage() {
     },
     [history, padZero, persistHistory]
   );
+
+  const handleImageSelected = useCallback(
+    async (file: File) => {
+      setError(null);
+      const objectUrl = URL.createObjectURL(file);
+
+      if (quickScan) {
+        try {
+          setScanning(true);
+          const processed = await processImageForScan(objectUrl, 0, null);
+          URL.revokeObjectURL(objectUrl);
+          await handleScanReady(processed);
+        } catch (err) {
+          URL.revokeObjectURL(objectUrl);
+          setScanning(false);
+          setError(err instanceof Error ? err.message : 'ছবি প্রসেস করা যায়নি।');
+        }
+        return;
+      }
+
+      setPendingCropUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return objectUrl;
+      });
+    },
+    [handleScanReady, quickScan]
+  );
+
+  const handleCancelCrop = useCallback(() => {
+    setPendingCropUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  }, []);
 
   function handleResultChange(updated: ExtractedPersonData) {
     setResult(updated);
@@ -219,7 +263,10 @@ export default function HomePage() {
   function handleReset() {
     setResult(null);
     setError(null);
-    setPreviewInfo(null);
+    setPreviewInfo((prev) => {
+      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
     setActiveHistoryId(null);
     setScanning(false);
   }
@@ -254,7 +301,10 @@ export default function HomePage() {
           });
           setActiveHistoryId(item.id);
           setError(null);
-          setPreviewInfo(null);
+          setPreviewInfo((prev) => {
+            if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+            return null;
+          });
         }}
         onDelete={(id) => {
           const filtered = history.filter((i) => i.id !== id);
@@ -287,6 +337,22 @@ export default function HomePage() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {/* Quick Scan Header Shortcut (desktop/tablet; mobile uses CaptureZone switch) */}
+            <button
+              type="button"
+              onClick={() => setQuickScan((q) => !q)}
+              title="Quick Scan (স্কিপ ক্রপ) চালু/বন্ধ করুন"
+              aria-pressed={quickScan}
+              className={`hidden sm:flex min-h-[40px] items-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition ${
+                quickScan
+                  ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
+                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              <span>Quick</span>
+            </button>
+
             {/* Date Format Toggle (04 vs 4) */}
             <button
               type="button"
@@ -349,26 +415,47 @@ export default function HomePage() {
       {/* Main Content */}
       <main className="mx-auto w-full max-w-2xl flex-1 space-y-4 px-3 py-4 sm:px-4 sm:py-6">
         {!result && !scanning && (
-          <CaptureZone onImageSelected={handleImageSelected} disabled={scanning} />
+          <CaptureZone
+            onImageSelected={handleImageSelected}
+            quickScan={quickScan}
+            onToggleQuickScan={() => setQuickScan((q) => !q)}
+            disabled={scanning}
+          />
         )}
 
-        {/* Scanned Image Preview Strip */}
+        {/* Scanned Image Preview Strip with Timing Badge */}
         {previewInfo && (
           <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-2.5 dark:border-slate-800 dark:bg-slate-900">
             <div className="flex min-w-0 items-center gap-3">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={previewInfo.dataUrl}
+                src={previewInfo.previewUrl}
                 alt="স্ক্যান করা ডকুমেন্ট প্রিভিউ"
                 className="h-12 w-16 shrink-0 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
               />
-              <div className="min-w-0">
-                <p className="font-bangla truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  {scanning ? 'AI দিয়ে ডকুমেন্ট পড়া হচ্ছে...' : 'স্ক্যান সম্পন্ন হয়েছে'}
-                </p>
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <p className="font-bangla truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    {scanning ? 'AI দিয়ে ডকুমেন্ট পড়া হচ্ছে...' : 'স্ক্যান সম্পন্ন'}
+                  </p>
+                  {previewInfo.meta && (
+                    <span
+                      className={`font-mono-code inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        previewInfo.meta.passUsed === 'fast'
+                          ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                          : 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300'
+                      }`}
+                    >
+                      {(previewInfo.meta.elapsedMs / 1000).toFixed(1)}s •{' '}
+                      {previewInfo.meta.passUsed === 'fast'
+                        ? 'Fast'
+                        : 'Deep Verified'}
+                    </span>
+                  )}
+                </div>
                 <p className="font-mono-code text-[11px] text-slate-500 dark:text-slate-400">
-                  {previewInfo.sizeKb} KB JPEG
-                  {previewInfo.modelUsed ? ` • ${previewInfo.modelUsed}` : ''}
+                  {previewInfo.sizeKb} KB {previewInfo.formatLabel}
+                  {previewInfo.meta?.modelUsed ? ` • ${previewInfo.meta.modelUsed}` : ''}
                 </p>
               </div>
             </div>

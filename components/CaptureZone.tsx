@@ -1,14 +1,21 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Camera, ImagePlus, UploadCloud, ClipboardPaste, Shield } from 'lucide-react';
+import { Camera, ImagePlus, UploadCloud, ClipboardPaste, Shield, Zap } from 'lucide-react';
 
 interface CaptureZoneProps {
   onImageSelected: (file: File) => void;
+  quickScan: boolean;
+  onToggleQuickScan: () => void;
   disabled?: boolean;
 }
 
-export function CaptureZone({ onImageSelected, disabled = false }: CaptureZoneProps) {
+export function CaptureZone({
+  onImageSelected,
+  quickScan,
+  onToggleQuickScan,
+  disabled = false,
+}: CaptureZoneProps) {
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -118,6 +125,44 @@ export function CaptureZone({ onImageSelected, disabled = false }: CaptureZonePr
             গ্যালারি / ফাইল নিন
           </button>
         </div>
+
+        {/* Quick Scan (Skip Crop) Mode Toggle */}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={quickScan}
+          onClick={onToggleQuickScan}
+          className={`font-bangla mt-4 flex min-h-[44px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-left text-xs transition ${
+            quickScan
+              ? 'border-emerald-300 bg-emerald-50/80 text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200'
+              : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:bg-slate-800/70'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Zap
+              className={`h-4 w-4 shrink-0 ${
+                quickScan ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+              }`}
+            />
+            <span>
+              <strong className="font-semibold">Quick Scan (স্কিপ ক্রপ)</strong>
+              <span className="block text-[11px] opacity-80">
+                একক কার্ড হলে ছবি নেওয়ার সাথে সাথেই স্ক্যান শুরু হবে
+              </span>
+            </span>
+          </span>
+          <span
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+              quickScan ? 'bg-emerald-600' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                quickScan ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </span>
+        </button>
 
         <div className="mt-4 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs text-slate-500 dark:text-slate-400">
           <span className="font-bangla inline-flex items-center gap-1.5">

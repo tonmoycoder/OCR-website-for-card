@@ -1,8 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { AiProviderError, extractBdDocumentWithAi } from '@/lib/ai-provider';
-import { normalizeExtractedData } from '@/lib/normalize-bd-doc';
 import { isRequestAuthorized } from '@/lib/pin-auth';
+
+// Closest Vercel edge/serverless region to Bangladesh
+export const preferredRegion = 'sin1';
+export const maxDuration = 25;
 
 const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp'] as const;
 type AllowedMimeType = (typeof ALLOWED_MIME_TYPES)[number];
@@ -30,47 +33,48 @@ export async function POST(req: NextRequest) {
   try {
     const contentType = req.headers.get('content-type') || '';
     let base64 = '';
-    let mimeType: AllowedMimeType = 'image/jpeg';
+    let mimeType: AllowedMimeType = 'image/webp';
     let padZero = true;
 
     if (contentType.includes('multipart/form-data')) {
       const form = await req.formData();
-      const file = form.get('file');
+      const uploaded = form.get('image') ?? form.get('file');
       const padRaw = form.get('padZero');
       if (typeof padRaw === 'string') {
         padZero = padRaw !== 'false';
       }
 
-      if (!(file instanceof File)) {
+      if (!(uploaded instanceof File)) {
         return NextResponse.json(
           { error: 'কোনো ছবি পাওয়া যায়নি। অনুগ্রহ করে আবার ছবি দিন।' },
           { status: 400 }
         );
       }
 
-      if (!isAllowedMime(file.type)) {
+      const detectedMime = uploaded.type || 'image/jpeg';
+      if (!isAllowedMime(detectedMime)) {
         return NextResponse.json(
-          { error: 'শুধুমাত্র JPEG, PNG বা WebP ছবি সাপোর্টেড।' },
+          { error: 'শুধুমাত্র WebP, JPEG বা PNG ছবি সাপোর্টেড।' },
           { status: 400 }
         );
       }
 
-      if (file.size > MAX_IMAGE_BYTES) {
+      if (uploaded.size > MAX_IMAGE_BYTES) {
         return NextResponse.json(
           { error: 'ছবির আকার ৪ মেগাবাইটের বেশি হতে পারবে না।' },
           { status: 413 }
         );
       }
 
-      const buffer = Buffer.from(await file.arrayBuffer());
+      const buffer = Buffer.from(await uploaded.arrayBuffer());
       base64 = buffer.toString('base64');
-      mimeType = file.type;
+      mimeType = detectedMime;
     } else {
       const rawBody = await req.json();
       const parsed = JsonScanSchema.safeParse(rawBody);
       if (!parsed.success) {
         return NextResponse.json(
-          { error: 'ছবির ফরম্যাট সঠিক নয়। JPEG, PNG বা WebP ছবি দিন।' },
+          { error: 'ছবির ফরম্যাট সঠিক নয়। WebP, JPEG বা PNG ছবি দিন।' },
           { status: 400 }
         );
       }
@@ -88,10 +92,13 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const { raw, modelUsed } = await extractBdDocumentWithAi(base64, mimeType);
-    const data = normalizeExtractedData(raw, padZero);
+    const result = await extractBdDocumentWithAi(base64, mimeType, padZero);
 
-    return NextResponse.json({ data, modelUsed });
+    return NextResponse.json({
+      data: result.data,
+      meta: result.meta,
+      modelUsed: result.meta.modelUsed,
+    });
   } catch (err) {
     if (err instanceof AiProviderError) {
       return NextResponse.json({ error: err.message }, { status: err.statusCode });
