@@ -163,7 +163,7 @@ export function normalizeExtractedData(
   return {
     documentType,
     banglaName: cleanNameField(raw.banglaName ?? ''),
-    englishName: cleanNameField(raw.englishName ?? ''),
+    englishName: cleanNameField(raw.englishName ?? '').toUpperCase(),
     isEnglishNameGenerated: Boolean(raw.isEnglishNameGenerated),
     fatherName: cleanNameField(raw.fatherName ?? ''),
     motherName: cleanNameField(raw.motherName ?? ''),

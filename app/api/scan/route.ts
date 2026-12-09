@@ -17,6 +17,7 @@ const JsonScanSchema = z.object({
   mimeType: z.enum(ALLOWED_MIME_TYPES),
   padZero: z.boolean().optional().default(true),
   deepScan: z.boolean().optional().default(false),
+  deepMode: z.boolean().optional().default(false),
 });
 
 function isAllowedMime(mime: string): mime is AllowedMimeType {
@@ -47,7 +48,7 @@ export async function POST(req: NextRequest) {
       const form = await req.formData();
       const uploaded = form.get('image') ?? form.get('file');
       const padRaw = form.get('padZero');
-      const deepRaw = form.get('deepScan');
+      const deepRaw = form.get('deepMode') ?? form.get('deepScan');
       if (typeof padRaw === 'string') {
         padZero = padRaw !== 'false';
       }
@@ -113,7 +114,7 @@ export async function POST(req: NextRequest) {
       base64 = parsed.data.imageBase64.replace(/^data:image\/\w+;base64,/, '');
       mimeType = parsed.data.mimeType;
       padZero = parsed.data.padZero;
-      deepScan = parsed.data.deepScan;
+      deepScan = parsed.data.deepMode || parsed.data.deepScan;
 
       const approxBytes = Math.ceil((base64.length * 3) / 4);
       if (approxBytes > MAX_IMAGE_BYTES) {

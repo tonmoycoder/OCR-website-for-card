@@ -63,6 +63,7 @@ export class AiProviderError extends Error {
 }
 
 // Non-deprecated Gemini models verified against @google/genai v3.8+
+// (gemini-2.5-* and gemini-2.0-* return 404 for new keys and are deprecated)
 const FAST_MODEL_CASCADE = [
   'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
@@ -264,6 +265,56 @@ async function runGeminiInteraction(
   return parseGeminiJsonSafe(text);
 }
 
+async function runOpenRouterFallback(
+  base64Image: string,
+  mimeType: string
+): Promise<RawExtractionResult | null> {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) return null;
+
+  const model =
+    process.env.OPENROUTER_MODEL?.trim() || 'google/gemma-3-27b-it:free';
+  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0,
+      max_tokens: 1536,
+      messages: [
+        { role: 'system', content: BD_DOC_SYSTEM_INSTRUCTION },
+        {
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: 'Extract JSON matching: documentType, banglaName, englishName, isEnglishNameGenerated, fatherName, motherName, dob, idNumber.',
+            },
+            {
+              type: 'image_url',
+              image_url: {
+                url: `data:${mimeType};base64,${base64Image}`,
+              },
+            },
+          ],
+        },
+      ],
+    }),
+  });
+
+  if (!response.ok) return null;
+  const json = (await response.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = json.choices?.[0]?.message?.content;
+  if (!content) return null;
+
+  return parseGeminiJsonSafe(content);
+}
+
 async function runOcrSpaceBackup(
   base64Image: string,
   mimeType: string
@@ -453,7 +504,25 @@ export async function extractBdDocumentWithAi(
     }
   }
 
-  // Optional Free Cloud Backup: OCR.space
+  // Optional Free Cloud Backup 1: OpenRouter free vision model
+  try {
+    const openRouterBackup = await runOpenRouterFallback(base64Image, mimeType);
+    if (openRouterBackup) {
+      return {
+        data: normalizeExtractedData(openRouterBackup, padZero),
+        meta: {
+          elapsedMs: Date.now() - t0,
+          modelUsed: process.env.OPENROUTER_MODEL?.trim() || 'openrouter-free',
+          keyIndexUsed: 0,
+          deepScan,
+        },
+      };
+    }
+  } catch (err) {
+    failureNotes.push(`openrouter:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
+  }
+
+  // Optional Free Cloud Backup 2: OCR.space
   try {
     const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType);
     if (ocrBackup) {
@@ -493,7 +562,7 @@ export async function extractBdDocumentWithAi(
 
   if (sawAuthOnly) {
     throw new AiProviderError(
-      'Gemini API কী সঠিক নয় বা অনুমতি নেই। সঠিক কী সেট করুন অথবা নিচের অফলাইন স্ক্যান ব্যবহার করুন।',
+      'Gemini API কী সঠিক নয় বা এই প্ল্যাটফর্মে অনুমোদিত নয়। অনুগ্রহ করে Google AI Studio (aistudio.google.com/apikey) থেকে একটি "AIza..." কী যোগ করুন অথবা নিচের অফলাইন স্ক্যান ব্যবহার করুন।',
       401,
       'INVALID_KEY',
       debugSummary

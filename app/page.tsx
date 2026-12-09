@@ -116,6 +116,7 @@ export default function HomePage() {
   const [scanning, setScanning] = useState(false);
   const [offlineRunning, setOfflineRunning] = useState(false);
   const [offlineProgress, setOfflineProgress] = useState(0);
+  const [offlineStage, setOfflineStage] = useState('');
   const [error, setError] = useState<ScanErrorState | null>(null);
   const [showDebug, setShowDebug] = useState(false);
   const [result, setResult] = useState<ExtractedPersonData | null>(null);
@@ -175,6 +176,7 @@ export default function HomePage() {
         const formData = new FormData();
         formData.append('image', processed.blob, 'document.jpg');
         formData.append('padZero', String(padZero));
+        formData.append('deepMode', String(deepScan));
         formData.append('deepScan', String(deepScan));
 
         const res = await fetch('/api/scan', {
@@ -292,13 +294,17 @@ export default function HomePage() {
 
     setOfflineRunning(true);
     setOfflineProgress(0);
+    setOfflineStage('প্রস্তুত হচ্ছে...');
     setError(null);
 
     try {
       const offline = await runOfflineTesseractOcr(
         lastProcessed.blob,
         padZero,
-        (pct) => setOfflineProgress(pct)
+        (pct, stage) => {
+          setOfflineProgress(pct);
+          if (stage) setOfflineStage(stage);
+        }
       );
 
       const newItem: ScanHistoryItem = {
@@ -315,7 +321,7 @@ export default function HomePage() {
               ...prev,
               meta: {
                 elapsedMs: offline.elapsedMs,
-                modelUsed: 'tesseract.js (অফলাইন)',
+                modelUsed: offline.usedBanglaPass ? 'Offline ben+eng' : 'Offline eng',
                 isOffline: true,
               },
             }
@@ -654,7 +660,7 @@ export default function HomePage() {
                   className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
                 >
                   <WifiOff className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                  অফলাইন স্ক্যান (API ছাড়া — ফ্রি)
+                  অফলাইন স্ক্যান (বাংলা + ইংরেজি — ফ্রি)
                 </button>
               )}
             </div>
@@ -665,7 +671,7 @@ export default function HomePage() {
                 onClick={() => setShowDebug((s) => !s)}
                 className="font-bangla inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-rose-800 hover:underline dark:text-rose-300"
               >
-                টেকনিক্যাল বিবরণ (Debug Info)
+                টেকনিক্যাল ডিবাগ তথ্য
                 {showDebug ? (
                   <ChevronUp className="h-3.5 w-3.5" />
                 ) : (
@@ -686,12 +692,18 @@ export default function HomePage() {
         {offlineRunning && (
           <div className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
             <Loader2 className="h-5 w-5 animate-spin shrink-0 text-amber-600 dark:text-amber-400" />
-            <div className="min-w-0 flex-1">
+            <div className="min-w-0 flex-1 space-y-1.5">
               <p className="font-bangla text-sm font-semibold">
-                ব্রাউজারে অফলাইন OCR চলছে ({offlineProgress}%)...
+                {offlineStage || `ব্রাউজারে অফলাইন OCR চলছে (${offlineProgress}%)...`}
               </p>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-amber-200 dark:bg-amber-900/60">
+                <div
+                  className="h-full rounded-full bg-amber-600 transition-all duration-200 dark:bg-amber-400"
+                  style={{ width: `${Math.min(100, Math.max(5, offlineProgress))}%` }}
+                />
+              </div>
               <p className="font-bangla text-xs opacity-80">
-                প্রথমবার ইংরেজি ও বাংলা ল্যাঙ্গুয়েজ ডেটা লোড হতে কয়েক সেকেন্ড লাগতে পারে
+                প্রথমবার বাংলা + ইংরেজি অফলাইন মডেল লোড হতে কয়েক সেকেন্ড লাগতে পারে ({offlineProgress}%)
               </p>
             </div>
           </div>

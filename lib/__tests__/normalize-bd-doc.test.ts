@@ -92,6 +92,7 @@ describe('normalizeExtractedData', () => {
     expect(res.warnings).toEqual([]);
     expect(res.dob).toBe('21/06/2014');
     expect(res.idNumber).toBe('20141812323135866');
+    expect(res.englishName).toBe('JANNATUL MAWYA ROZA');
   });
 
   it('normalizes an Old Boxed Bangla BRC extraction and preserves generated flag', () => {
