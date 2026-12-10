@@ -14,9 +14,9 @@ export interface ProcessedImageResult {
   sizeBytes: number;
 }
 
-const MAX_DIMENSION = 1500;
-const JPEG_QUALITY = 0.88;
-const SOFT_MAX_BYTES = 450 * 1024; // Target 180KB-380KB; step down gently only if huge
+const MAX_DIMENSION = 1280;
+const JPEG_QUALITY = 0.85;
+const SOFT_MAX_BYTES = 240 * 1024; // Target 100KB-220KB for fast 4G upload with crisp Bangla legibility
 
 function loadImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -87,7 +87,7 @@ export async function processImageForScan(
     ? Math.min(rotCanvas.height - sy, Math.round(cropArea.height))
     : rotCanvas.height;
 
-  // Step 3: Scale down only if longer than 1500px (never below 1400px for large docs)
+  // Step 3: Scale longest edge to 1280px (optimal speed + crisp Bangla & boxed digits)
   const longestSide = Math.max(sw, sh);
   const scale = longestSide > MAX_DIMENSION ? MAX_DIMENSION / longestSide : 1;
   const outWidth = Math.max(1, Math.round(sw * scale));
@@ -106,11 +106,11 @@ export async function processImageForScan(
   outCtx.imageSmoothingQuality = 'high';
   outCtx.drawImage(rotCanvas, sx, sy, sw, sh, 0, 0, outWidth, outHeight);
 
-  // Step 4: Export crisp JPEG at quality 0.88 (target 180KB-380KB, never over-compressed WebP)
+  // Step 4: Export crisp JPEG at quality 0.82 (target 110KB-200KB)
   let quality = JPEG_QUALITY;
   let blob = await canvasToJpegBlob(outCanvas, quality);
-  while (blob.size > SOFT_MAX_BYTES && quality > 0.76) {
-    quality = Math.max(0.76, Number((quality - 0.04).toFixed(2)));
+  while (blob.size > SOFT_MAX_BYTES && quality > 0.72) {
+    quality = Math.max(0.72, Number((quality - 0.04).toFixed(2)));
     blob = await canvasToJpegBlob(outCanvas, quality);
   }
 

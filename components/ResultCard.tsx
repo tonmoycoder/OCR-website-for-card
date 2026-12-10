@@ -4,57 +4,76 @@ import { useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Code2,
   Copy,
   RefreshCw,
+  UserPlus,
   X,
 } from 'lucide-react';
 import type { ExtractedPersonData } from '@/lib/normalize-bd-doc';
+import { validateBirthRegNumber } from '@/lib/bd-brc-validator';
+import { computeAgeFromDob, transliterateBanglaNameToEnglish } from '@/lib/transliterate';
 
 interface ResultCardProps {
   data: ExtractedPersonData;
   onChange: (updated: ExtractedPersonData) => void;
   onReset: () => void;
+  onAddToFamily: () => void;
+  isAddedToFamily?: boolean;
 }
 
 type EditableFieldKey =
   | 'banglaName'
   | 'englishName'
-  | 'fatherName'
-  | 'motherName'
+  | 'fatherNameBangla'
+  | 'fatherNameEnglish'
+  | 'motherNameBangla'
+  | 'motherNameEnglish'
   | 'dob'
   | 'idNumber';
 
 const DOC_BADGE: Record<
   ExtractedPersonData['documentType'],
-  { label: string; style: string }
+  { label: string; shortLabel: string; style: string }
 > = {
   NID: {
     label: 'স্মার্ট / এনআইডি',
+    shortLabel: 'NID',
     style:
       'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800',
   },
   BIRTH_CERT_DIGITAL: {
     label: 'ডিজিটাল জন্ম নিবন্ধন',
+    shortLabel: 'জন্ম সনদ',
     style:
       'bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/50 dark:text-sky-300 dark:border-sky-800',
   },
   BIRTH_CERT_OLD: {
     label: 'পুরোনো বাংলা জন্ম নিবন্ধন',
+    shortLabel: 'পুরোনো জন্ম সনদ',
     style:
       'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
   },
   UNKNOWN: {
     label: 'অন্যান্য ডকুমেন্ট',
+    shortLabel: 'ডকুমেন্ট',
     style:
       'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
   },
 };
 
-export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
+export function ResultCard({
+  data,
+  onChange,
+  onReset,
+  onAddToFamily,
+  isAddedToFamily = false,
+}: ResultCardProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copiedTracker, setCopiedTracker] = useState<Record<string, boolean>>({});
   const [dismissedWarnings, setDismissedWarnings] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const [copyAllMode, setCopyAllMode] = useState<'tsv' | 'lines'>('tsv');
@@ -62,15 +81,7 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
   async function copyValue(key: string, text: string) {
     try {
       await navigator.clipboard.writeText(text);
-      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-        navigator.vibrate?.(40);
-      }
-      setCopiedKey(key);
-      window.setTimeout(() => {
-        setCopiedKey((prev) => (prev === key ? null : prev));
-      }, 1500);
     } catch {
-      // Fallback for older mobile webviews
       const textarea = document.createElement('textarea');
       textarea.value = text;
       textarea.style.position = 'fixed';
@@ -79,22 +90,55 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
       textarea.select();
       document.execCommand('copy');
       document.body.removeChild(textarea);
-      setCopiedKey(key);
-      window.setTimeout(() => {
-        setCopiedKey((prev) => (prev === key ? null : prev));
-      }, 1500);
     }
+
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      navigator.vibrate?.(40);
+    }
+    setCopiedKey(key);
+    if (key !== '__all__') {
+      setCopiedTracker((prev) => ({ ...prev, [key]: true }));
+    }
+    window.setTimeout(() => {
+      setCopiedKey((prev) => (prev === key ? null : prev));
+    }, 1500);
   }
 
   function handleFieldChange(field: EditableFieldKey, value: string) {
+    const isEnglishField =
+      field === 'englishName' ||
+      field === 'fatherNameEnglish' ||
+      field === 'motherNameEnglish';
+    const nextValue = isEnglishField ? value.toUpperCase() : value;
+
     const next: ExtractedPersonData = {
       ...data,
-      [field]: value,
+      [field]: nextValue,
     };
     if (field === 'englishName' && data.isEnglishNameGenerated) {
       next.isEnglishNameGenerated = false;
     }
+    if (field === 'fatherNameEnglish' && data.isFatherEnglishGenerated) {
+      next.isFatherEnglishGenerated = false;
+    }
+    if (field === 'motherNameEnglish' && data.isMotherEnglishGenerated) {
+      next.isMotherEnglishGenerated = false;
+    }
     onChange(next);
+  }
+
+  function refreshEnglishFromBangla(
+    bnValue: string,
+    enField: 'englishName' | 'fatherNameEnglish' | 'motherNameEnglish',
+    flagField: 'isEnglishNameGenerated' | 'isFatherEnglishGenerated' | 'isMotherEnglishGenerated'
+  ) {
+    const translated = transliterateBanglaNameToEnglish(bnValue).toUpperCase();
+    if (!translated) return;
+    onChange({
+      ...data,
+      [enField]: translated,
+      [flagField]: true,
+    });
   }
 
   function handleCopyAll() {
@@ -103,16 +147,20 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
         ? [
             data.banglaName,
             data.englishName,
-            data.fatherName,
-            data.motherName,
+            data.fatherNameBangla,
+            data.fatherNameEnglish,
+            data.motherNameBangla,
+            data.motherNameEnglish,
             data.dob,
             data.idNumber,
           ].join('\t')
         : [
             `নাম (বাংলা): ${data.banglaName}`,
             `Name (English): ${data.englishName}`,
-            `পিতার নাম: ${data.fatherName}`,
-            `মাতার নাম: ${data.motherName}`,
+            `পিতার নাম (বাংলা): ${data.fatherNameBangla}`,
+            `Father's Name (English): ${data.fatherNameEnglish}`,
+            `মাতার নাম (বাংলা): ${data.motherNameBangla}`,
+            `Mother's Name (English): ${data.motherNameEnglish}`,
             `জন্ম তারিখ: ${data.dob}`,
             `NID / জন্ম নিবন্ধন নম্বর: ${data.idNumber}`,
           ].join('\n');
@@ -122,67 +170,230 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
 
   const badge = DOC_BADGE[data.documentType] ?? DOC_BADGE.UNKNOWN;
   const digitCount = data.idNumber.replace(/[^0-9]/g, '').length;
+  const ageYears = computeAgeFromDob(data.dob);
+  const isBirthCert =
+    data.documentType === 'BIRTH_CERT_DIGITAL' || data.documentType === 'BIRTH_CERT_OLD';
+  const liveBrcSegments = isBirthCert
+    ? validateBirthRegNumber(data.idNumber, data.dob, data.documentType, data.unionName ?? '')
+    : null;
+  const mentionsBegampur = /বেগমপুর|begampur|begunbari/i.test(data.unionName ?? '');
 
-  const fields: Array<{
-    key: EditableFieldKey;
-    label: string;
-    placeholder: string;
-    mono?: boolean;
-    extra?: React.ReactNode;
+  const groups: Array<{
+    groupTitle: string;
+    items: Array<{
+      key: EditableFieldKey;
+      label: string;
+      placeholder: string;
+      mono?: boolean;
+      extra?: React.ReactNode;
+      footer?: React.ReactNode;
+    }>;
   }> = [
     {
-      key: 'banglaName',
-      label: 'নাম (বাংলা)',
-      placeholder: 'যেমন: মোঃ নাইম ইসলাম',
+      groupTitle: 'ব্যক্তির তথ্য',
+      items: [
+        {
+          key: 'banglaName',
+          label: 'নাম (বাংলা)',
+          placeholder: 'যেমন: মোঃ নাইম ইসলাম',
+        },
+        {
+          key: 'englishName',
+          label: 'NAME (ENGLISH)',
+          placeholder: 'E.G. MD NAIM ISLAM',
+          extra: (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {data.isEnglishNameGenerated && (
+                <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
+                  Auto English
+                </span>
+              )}
+              {data.banglaName && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    refreshEnglishFromBangla(
+                      data.banglaName,
+                      'englishName',
+                      'isEnglishNameGenerated'
+                    )
+                  }
+                  title="বাংলা নাম থেকে ইংরেজি বানান আপডেট করুন"
+                  className="font-bangla inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  ইংরেজি আপডেট
+                </button>
+              )}
+            </div>
+          ),
+        },
+      ],
     },
     {
-      key: 'englishName',
-      label: 'Name (English)',
-      placeholder: 'e.g. Md Naim Islam',
-      extra: data.isEnglishNameGenerated ? (
-        <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
-          AI Suggested • বানান দেখে নিন
-        </span>
-      ) : null,
+      groupTitle: 'পিতার তথ্য',
+      items: [
+        {
+          key: 'fatherNameBangla',
+          label: 'পিতার নাম (বাংলা)',
+          placeholder: 'পিতার বাংলা নাম',
+        },
+        {
+          key: 'fatherNameEnglish',
+          label: "FATHER'S NAME (ENGLISH)",
+          placeholder: 'E.G. MD ANARUL HAQUE',
+          extra: (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {data.isFatherEnglishGenerated && (
+                <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
+                  Auto English
+                </span>
+              )}
+              {data.fatherNameBangla && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    refreshEnglishFromBangla(
+                      data.fatherNameBangla,
+                      'fatherNameEnglish',
+                      'isFatherEnglishGenerated'
+                    )
+                  }
+                  title="পিতার বাংলা নাম থেকে ইংরেজি আপডেট করুন"
+                  className="font-bangla inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  ইংরেজি আপডেট
+                </button>
+              )}
+            </div>
+          ),
+        },
+      ],
     },
     {
-      key: 'fatherName',
-      label: 'পিতার নাম (Father’s Name)',
-      placeholder: 'পিতার নাম',
+      groupTitle: 'মাতার তথ্য',
+      items: [
+        {
+          key: 'motherNameBangla',
+          label: 'মাতার নাম (বাংলা)',
+          placeholder: 'মাতার বাংলা নাম',
+        },
+        {
+          key: 'motherNameEnglish',
+          label: "MOTHER'S NAME (ENGLISH)",
+          placeholder: 'E.G. MST FATEMA KHATUN',
+          extra: (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {data.isMotherEnglishGenerated && (
+                <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
+                  Auto English
+                </span>
+              )}
+              {data.motherNameBangla && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    refreshEnglishFromBangla(
+                      data.motherNameBangla,
+                      'motherNameEnglish',
+                      'isMotherEnglishGenerated'
+                    )
+                  }
+                  title="মাতার বাংলা নাম থেকে ইংরেজি আপডেট করুন"
+                  className="font-bangla inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  ইংরেজি আপডেট
+                </button>
+              )}
+            </div>
+          ),
+        },
+      ],
     },
     {
-      key: 'motherName',
-      label: 'মাতার নাম (Mother’s Name)',
-      placeholder: 'মাতার নাম',
-    },
-    {
-      key: 'dob',
-      label: 'জন্ম তারিখ (Date of Birth)',
-      placeholder: 'DD/MM/YYYY',
-      mono: true,
-    },
-    {
-      key: 'idNumber',
-      label: 'NID / জন্ম নিবন্ধন নম্বর',
-      placeholder: 'সংখ্যা লিখুন',
-      mono: true,
-      extra: (
-        <span className="font-mono-code inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-          {digitCount} digits
-        </span>
-      ),
+      groupTitle: 'পরিচয় ও জন্ম তথ্য',
+      items: [
+        {
+          key: 'dob',
+          label: 'জন্ম তারিখ (DD/MM/YYYY)',
+          placeholder: 'DD/MM/YYYY',
+          mono: true,
+          extra:
+            ageYears !== null ? (
+              <span className="font-bangla inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                বয়স: {ageYears} বছর • {badge.shortLabel}
+              </span>
+            ) : null,
+        },
+        {
+          key: 'idNumber',
+          label: 'NID / জন্ম নিবন্ধন নম্বর',
+          placeholder: 'সংখ্যা লিখুন',
+          mono: true,
+          extra: (
+            <span className="font-mono-code inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+              {digitCount} digits
+            </span>
+          ),
+          footer:
+            liveBrcSegments && liveBrcSegments.isSeventeenDigit ? (
+              <div
+                data-testid="brc-segment-chips"
+                className="font-bangla mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]"
+              >
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${
+                    liveBrcSegments.yearMatchesDob === true
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      : liveBrcSegments.yearMatchesDob === false
+                        ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-300'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  সাল: <span className="font-mono-code font-semibold">{liveBrcSegments.yearPart}</span>
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-medium ${
+                    liveBrcSegments.isBegampurCode
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300'
+                      : mentionsBegampur
+                        ? 'border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-300'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  ইউনিয়ন: <span className="font-mono-code font-semibold">{liveBrcSegments.geoCodePart}</span>
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-medium text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  সিরিয়াল: <span className="font-mono-code font-semibold">{liveBrcSegments.serialPart}</span>
+                </span>
+              </div>
+            ) : null,
+        },
+      ],
     },
   ];
 
+  const copiedCount = Object.values(copiedTracker).filter(Boolean).length;
+
   return (
-    <div className="space-y-3 pb-28">
-      {/* Header badge */}
+    <div className="space-y-3.5 pb-32">
+      {/* Header badge & Copy Progress */}
       <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-        <span
-          className={`font-bangla inline-flex items-center rounded-full border px-3 py-1 text-xs font-semibold ${badge.style}`}
-        >
-          {badge.label}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`font-bangla inline-flex items-center rounded-full border px-3 py-1 text-xs font-semibold ${badge.style}`}
+          >
+            {badge.label}
+          </span>
+          {copiedCount > 0 && (
+            <span className="font-bangla inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+              <CheckCircle2 className="h-3.5 w-3.5" />
+              {copiedCount}/8 কপি করা হয়েছে
+            </span>
+          )}
+        </div>
         <span className="font-bangla text-xs text-slate-500 dark:text-slate-400">
           প্রয়োজনে সরাসরি লিখে এডিট করুন
         </span>
@@ -213,68 +424,97 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
         </div>
       )}
 
-      {/* 6 Separate Inline-Editable Cards with Individual Copy Buttons */}
-      <div className="grid grid-cols-1 gap-2.5">
-        {fields.map(({ key, label, placeholder, mono, extra }) => {
-          const val = data[key];
-          const isCopied = copiedKey === key;
+      {/* 8 Separate Inline-Editable Cards Grouped for Family Card Entry */}
+      <div className="space-y-4">
+        {groups.map((group) => (
+          <div key={group.groupTitle} className="space-y-2">
+            <h3 className="font-bangla px-1 text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              {group.groupTitle}
+            </h3>
+            <div className="grid grid-cols-1 gap-2">
+              {group.items.map(({ key, label, placeholder, mono, extra, footer }) => {
+                const val = data[key];
+                const isJustCopied = copiedKey === key;
+                const wasCopied = Boolean(copiedTracker[key]);
 
-          return (
-            <div
-              key={key}
-              className="flex items-stretch justify-between gap-2.5 rounded-xl border border-slate-200 bg-white p-3 shadow-2xs transition focus-within:border-emerald-500 dark:border-slate-800 dark:bg-slate-900"
-            >
-              <div className="min-w-0 flex-1">
-                <div className="mb-1 flex flex-wrap items-center gap-2">
-                  <label
-                    htmlFor={`field-${key}`}
-                    className="font-bangla text-xs font-medium text-slate-500 dark:text-slate-400"
+                return (
+                  <div
+                    key={key}
+                    className={`flex items-stretch justify-between gap-2.5 rounded-xl border p-3 shadow-2xs transition focus-within:border-emerald-500 ${
+                      wasCopied
+                        ? 'border-emerald-300/80 bg-emerald-50/35 dark:border-emerald-800/70 dark:bg-emerald-950/20'
+                        : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
+                    }`}
                   >
-                    {label}
-                  </label>
-                  {extra}
-                </div>
-                <input
-                  id={`field-${key}`}
-                  type="text"
-                  value={val}
-                  onChange={(e) => handleFieldChange(key, e.target.value)}
-                  placeholder={placeholder}
-                  className={`w-full rounded-lg bg-transparent py-1 text-base font-semibold text-slate-900 placeholder:text-slate-300 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-600 ${
-                    mono ? 'font-mono-code tracking-wide' : 'font-bangla'
-                  }`}
-                />
-              </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="mb-1 flex flex-wrap items-center gap-2">
+                        {wasCopied && (
+                          <CheckCircle2
+                            className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400"
+                            aria-label="ইতিমধ্যে কপি হয়েছে"
+                          />
+                        )}
+                        <label
+                          htmlFor={`field-${key}`}
+                          className="font-bangla text-xs font-medium text-slate-500 dark:text-slate-400"
+                        >
+                          {label}
+                        </label>
+                        {extra}
+                      </div>
+                      <input
+                        id={`field-${key}`}
+                        type="text"
+                        value={val}
+                        onChange={(e) => handleFieldChange(key, e.target.value)}
+                        placeholder={placeholder}
+                        className={`w-full rounded-lg bg-transparent py-1 text-base font-semibold text-slate-900 placeholder:text-slate-300 focus:outline-none dark:text-slate-100 dark:placeholder:text-slate-600 ${
+                          mono ? 'font-mono-code tracking-wide' : 'font-bangla'
+                        }`}
+                      />
+                      {footer}
+                    </div>
 
-              <button
-                type="button"
-                onClick={() => copyValue(key, val)}
-                disabled={!val}
-                aria-label={`${label} কপি করুন`}
-                className={`font-bangla flex min-h-[44px] min-w-[84px] shrink-0 items-center justify-center gap-1.5 self-center rounded-xl border px-3 text-xs font-semibold transition active:scale-[0.97] disabled:opacity-40 ${
-                  isCopied
-                    ? 'border-emerald-500 bg-emerald-600 text-white'
-                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                {isCopied ? (
-                  <>
-                    <Check className="h-4 w-4" />
-                    কপি হয়েছে
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-4 w-4" />
-                    কপি
-                  </>
-                )}
-              </button>
+                    <button
+                      type="button"
+                      onClick={() => copyValue(key, val)}
+                      disabled={!val}
+                      aria-label={`${label} কপি করুন`}
+                      data-copied={wasCopied ? 'true' : 'false'}
+                      className={`font-bangla flex min-h-[44px] min-w-[84px] shrink-0 items-center justify-center gap-1.5 self-center rounded-xl border px-3 text-xs font-semibold transition active:scale-[0.97] disabled:opacity-40 ${
+                        isJustCopied
+                          ? 'border-emerald-600 bg-emerald-600 text-white'
+                          : wasCopied
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {isJustCopied ? (
+                        <>
+                          <Check className="h-4 w-4" />
+                          কপি হয়েছে
+                        </>
+                      ) : wasCopied ? (
+                        <>
+                          <Check className="h-4 w-4" />
+                          আবার কপি
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-4 w-4" />
+                          কপি
+                        </>
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
             </div>
-          );
-        })}
+          </div>
+        ))}
       </div>
 
-      {/* Collapsible Raw JSON / Debug View */}
+      {/* Collapsible Raw JSON / Verbatim View */}
       <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         <button
           type="button"
@@ -297,7 +537,7 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
 
       {/* Sticky Bottom Action Bar */}
       <div className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-3 py-2.5 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/95">
-        <div className="mx-auto flex max-w-2xl items-center gap-2">
+        <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2">
           <div className="flex shrink-0 rounded-xl border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-900">
             <button
               type="button"
@@ -328,7 +568,7 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
           <button
             type="button"
             onClick={handleCopyAll}
-            className={`font-bangla flex min-h-[46px] flex-1 items-center justify-center gap-2 rounded-xl px-4 text-sm font-semibold text-white transition active:scale-[0.98] ${
+            className={`font-bangla flex min-h-[46px] flex-1 items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-white transition active:scale-[0.98] sm:text-sm ${
               copiedKey === '__all__'
                 ? 'bg-emerald-700'
                 : 'bg-emerald-600 hover:bg-emerald-700'
@@ -337,12 +577,35 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
             {copiedKey === '__all__' ? (
               <>
                 <Check className="h-4 w-4" />
-                সব কপি হয়েছে
+                কপি হয়েছে
               </>
             ) : (
               <>
                 <Copy className="h-4 w-4" />
-                সব কপি করুন
+                সব কপি
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onAddToFamily}
+            disabled={isAddedToFamily}
+            className={`font-bangla flex min-h-[46px] shrink-0 items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-semibold transition sm:text-sm ${
+              isAddedToFamily
+                ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300'
+                : 'border-emerald-600 bg-white text-emerald-700 hover:bg-emerald-50 dark:border-emerald-700 dark:bg-slate-900 dark:text-emerald-300 dark:hover:bg-emerald-950/40'
+            }`}
+          >
+            {isAddedToFamily ? (
+              <>
+                <Check className="h-4 w-4" />
+                পরিবারে যুক্ত
+              </>
+            ) : (
+              <>
+                <UserPlus className="h-4 w-4" />
+                + পরিবারে যোগ
               </>
             )}
           </button>
@@ -350,7 +613,7 @@ export function ResultCard({ data, onChange, onReset }: ResultCardProps) {
           <button
             type="button"
             onClick={onReset}
-            className="font-bangla flex min-h-[46px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-sm font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+            className="font-bangla flex min-h-[46px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 sm:text-sm"
           >
             <RefreshCw className="h-4 w-4" />
             নতুন

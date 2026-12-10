@@ -1,15 +1,36 @@
+import {
+  formatEnglishUpper,
+  validateBirthRegNumber,
+  type BrcSegmentCheck,
+} from './bd-brc-validator';
+import {
+  repairBrokenBanglaSpacing,
+  transliterateBanglaNameToEnglish,
+} from './transliterate';
+
 export type DocumentType = 'NID' | 'BIRTH_CERT_DIGITAL' | 'BIRTH_CERT_OLD' | 'UNKNOWN';
 
 export interface ExtractedPersonData {
   documentType: DocumentType;
+  unionName?: string;
   banglaName: string;
   englishName: string;
   isEnglishNameGenerated: boolean;
-  fatherName: string;
-  motherName: string;
+  fatherNameBangla: string;
+  fatherNameEnglish: string;
+  isFatherEnglishGenerated: boolean;
+  motherNameBangla: string;
+  motherNameEnglish: string;
+  isMotherEnglishGenerated: boolean;
   dob: string;
   idNumber: string;
+  brcSegments?: BrcSegmentCheck;
   warnings: string[];
+}
+
+export interface LegacyCompatiblePersonData extends Partial<ExtractedPersonData> {
+  fatherName?: string;
+  motherName?: string;
 }
 
 const BN_DIGITS: Record<string, string> = {
@@ -73,8 +94,10 @@ export function toEnglishDigits(input: string): string {
   return (input || '').replace(/[০-৯]/g, (d) => BN_DIGITS[d] ?? d);
 }
 
+const PLACEHOLDER_RE = /^(?:null|undefined|n\/a|na|none|-+)$/i;
+
 export function cleanNameField(input: string): string {
-  return (input || '')
+  const cleaned = (input || '')
     .trim()
     .replace(
       /^(?:পিতার নাম|মাতার নাম|Father's Name|Mother's Name|নাম|Name|পিতা|মাতা|Father|Mother)\s*(?:[:ঃ\-]+|\s)\s*/i,
@@ -83,6 +106,7 @@ export function cleanNameField(input: string): string {
     .replace(/[।.,;:\s]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+  return PLACEHOLDER_RE.test(cleaned) ? '' : cleaned;
 }
 
 export function normalizeIdNumber(raw: string): string {
@@ -101,13 +125,11 @@ export function normalizeDob(raw: string, padZero = true): string {
       ? `${d.padStart(2, '0')}/${m.padStart(2, '0')}/${y}`
       : `${Number(d)}/${Number(m)}/${y}`;
 
-  // Numeric: DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, or spaced boxed digits "23 01 2015"
   const numMatch = cleaned.match(/^(\d{1,2})[\/\-\.\s]+(\d{1,2})[\/\-\.\s]+(\d{4})$/);
   if (numMatch) {
     return format(numMatch[1], numMatch[2], numMatch[3]);
   }
 
-  // Text month: "10 Jun 1971", "13ই এপ্রিল 2001", "13 April 2001"
   const txtMatch = cleaned.match(
     /^(\d{1,2})(?:st|nd|rd|th|ই|শে|ঠা|রা|লা)?\s+([^\d\s]+)\s+(\d{4})$/i
   );
@@ -119,14 +141,51 @@ export function normalizeDob(raw: string, padZero = true): string {
   return cleaned;
 }
 
+const hasBanglaScript = (text: string) => /[\u0980-\u09FF]/.test(text);
+
+function resolveBilingualPair(
+  rawBangla: string,
+  rawEnglish: string,
+  rawGeneratedFlag?: boolean
+): { bangla: string; english: string; generated: boolean } {
+  const cleanedBn = repairBrokenBanglaSpacing(cleanNameField(rawBangla));
+  const cleanedEn = formatEnglishUpper(cleanNameField(rawEnglish));
+
+  let bangla = cleanedBn;
+  let english = cleanedEn;
+  let generated = Boolean(rawGeneratedFlag);
+
+  // If caller passed English inside bangla field by mistake
+  if (!english && bangla && !hasBanglaScript(bangla)) {
+    english = formatEnglishUpper(bangla);
+    bangla = '';
+    generated = false;
+  }
+
+  // Double-layer guarantee: auto-transliterate in ALL CAPS when Bangla exists and English is empty
+  if (!english && bangla) {
+    english = formatEnglishUpper(transliterateBanglaNameToEnglish(bangla));
+    generated = Boolean(english);
+  }
+
+  return { bangla, english, generated };
+}
+
 export function normalizeExtractedData(
-  raw: Partial<ExtractedPersonData>,
+  raw: LegacyCompatiblePersonData,
   padZero = true
 ): ExtractedPersonData {
   const warnings: string[] = [];
   const documentType: DocumentType = raw.documentType ?? 'UNKNOWN';
-  const dob = normalizeDob(raw.dob ?? '', padZero);
-  const idNumber = normalizeIdNumber(raw.idNumber ?? '');
+  const rawUnion = (raw.unionName ?? '').replace(/\s+/g, ' ').trim();
+  const unionName = PLACEHOLDER_RE.test(rawUnion) ? '' : rawUnion;
+  const dob = normalizeDob(
+    PLACEHOLDER_RE.test((raw.dob ?? '').trim()) ? '' : (raw.dob ?? ''),
+    padZero
+  );
+  const idNumber = normalizeIdNumber(
+    PLACEHOLDER_RE.test((raw.idNumber ?? '').trim()) ? '' : (raw.idNumber ?? '')
+  );
 
   if (documentType === 'NID' && ![10, 13, 17].includes(idNumber.length)) {
     warnings.push(
@@ -134,41 +193,50 @@ export function normalizeExtractedData(
     );
   }
 
-  if (
-    (documentType === 'BIRTH_CERT_DIGITAL' || documentType === 'BIRTH_CERT_OLD') &&
-    ![13, 17].includes(idNumber.length)
-  ) {
-    warnings.push(
-      `জন্ম নিবন্ধন নম্বরে ${idNumber.length}টি সংখ্যা পাওয়া গেছে (সাধারণত ১৭ বা ১৩ ডিজিট হয়)। অনুগ্রহ করে মিলিয়ে নিন।`
-    );
-  }
-
-  const dobParts = dob.split('/');
-  const dobYear = dobParts.length === 3 ? dobParts[2] : '';
-  if (
-    (documentType === 'BIRTH_CERT_DIGITAL' || documentType === 'BIRTH_CERT_OLD') &&
-    idNumber.length === 17 &&
-    dobYear &&
-    !idNumber.startsWith(dobYear)
-  ) {
-    warnings.push(
-      `জন্ম সাল (${dobYear}) ও নিবন্ধন নম্বরের প্রথম ৪ সংখ্যা (${idNumber.slice(0, 4)}) মিলছে না—নম্বরটি যাচাই করুন।`
-    );
+  const isBirthCert =
+    documentType === 'BIRTH_CERT_DIGITAL' || documentType === 'BIRTH_CERT_OLD';
+  const brcSegments = isBirthCert
+    ? validateBirthRegNumber(idNumber, dob, documentType, unionName)
+    : undefined;
+  if (brcSegments && brcSegments.warnings.length > 0) {
+    warnings.push(...brcSegments.warnings);
   }
 
   if (!/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(dob)) {
     warnings.push('জন্ম তারিখ সঠিকভাবে ফরম্যাট করা যায়নি—ম্যানুয়ালি দেখে নিন।');
   }
 
+  const person = resolveBilingualPair(
+    raw.banglaName ?? '',
+    raw.englishName ?? '',
+    raw.isEnglishNameGenerated
+  );
+  const father = resolveBilingualPair(
+    raw.fatherNameBangla ?? raw.fatherName ?? '',
+    raw.fatherNameEnglish ?? '',
+    raw.isFatherEnglishGenerated
+  );
+  const mother = resolveBilingualPair(
+    raw.motherNameBangla ?? raw.motherName ?? '',
+    raw.motherNameEnglish ?? '',
+    raw.isMotherEnglishGenerated
+  );
+
   return {
     documentType,
-    banglaName: cleanNameField(raw.banglaName ?? ''),
-    englishName: cleanNameField(raw.englishName ?? '').toUpperCase(),
-    isEnglishNameGenerated: Boolean(raw.isEnglishNameGenerated),
-    fatherName: cleanNameField(raw.fatherName ?? ''),
-    motherName: cleanNameField(raw.motherName ?? ''),
+    ...(unionName ? { unionName } : {}),
+    banglaName: person.bangla,
+    englishName: person.english,
+    isEnglishNameGenerated: person.generated,
+    fatherNameBangla: father.bangla,
+    fatherNameEnglish: father.english,
+    isFatherEnglishGenerated: father.generated,
+    motherNameBangla: mother.bangla,
+    motherNameEnglish: mother.english,
+    isMotherEnglishGenerated: mother.generated,
     dob,
     idNumber,
+    ...(brcSegments ? { brcSegments } : {}),
     warnings,
   };
 }

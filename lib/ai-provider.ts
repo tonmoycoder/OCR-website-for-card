@@ -1,5 +1,6 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, MediaResolution, ThinkingLevel } from '@google/genai';
 import { z } from 'zod';
+import { extractWithGoogleCloudVision } from './cloud-vision';
 import { BD_DOC_JSON_SCHEMA, BD_DOC_SYSTEM_INSTRUCTION } from './gemini-schema';
 import {
   normalizeDob,
@@ -12,11 +13,16 @@ const RawExtractionSchema = z.object({
   documentType: z
     .enum(['NID', 'BIRTH_CERT_DIGITAL', 'BIRTH_CERT_OLD', 'UNKNOWN'])
     .default('UNKNOWN'),
+  unionName: z.string().optional().default(''),
   banglaName: z.string().default(''),
   englishName: z.string().default(''),
   isEnglishNameGenerated: z.boolean().default(false),
-  fatherName: z.string().default(''),
-  motherName: z.string().default(''),
+  fatherNameBangla: z.string().default(''),
+  fatherNameEnglish: z.string().default(''),
+  isFatherEnglishGenerated: z.boolean().default(false),
+  motherNameBangla: z.string().default(''),
+  motherNameEnglish: z.string().default(''),
+  isMotherEnglishGenerated: z.boolean().default(false),
   dob: z.string().default(''),
   idNumber: z.string().default(''),
 });
@@ -62,8 +68,28 @@ export class AiProviderError extends Error {
   }
 }
 
+// 60s/5m Circuit Breaker: skip dead/rate-limited keys or models in 0ms
+const cooldownUntil = new Map<string, number>();
+
+export function clearProviderCooldowns() {
+  cooldownUntil.clear();
+}
+
+function isCoolingDown(id: string): boolean {
+  const until = cooldownUntil.get(id);
+  if (!until) return false;
+  if (Date.now() > until) {
+    cooldownUntil.delete(id);
+    return false;
+  }
+  return true;
+}
+
+function markCooldown(id: string, ms: number) {
+  cooldownUntil.set(id, Date.now() + ms);
+}
+
 // Non-deprecated Gemini models verified against @google/genai v3.8+
-// (gemini-2.5-* and gemini-2.0-* return 404 for new keys and are deprecated)
 const FAST_MODEL_CASCADE = [
   'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
@@ -100,7 +126,7 @@ export function classifyProviderError(err: unknown): {
 
   const rawMsg = err instanceof Error ? err.message : String(err);
   const msg = rawMsg.toLowerCase();
-  const detail = rawMsg.replace(/\s+/g, ' ').slice(0, 260);
+  const detail = rawMsg.replace(/\s+/g, ' ').slice(0, 220);
 
   if (
     status === 401 ||
@@ -156,7 +182,6 @@ export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
   try {
     return RawExtractionSchema.parse(JSON.parse(cleaned));
   } catch {
-    // Attempt recovery if JSON was truncated mid-stream or wrapped with extra prose
     const start = cleaned.indexOf('{');
     if (start >= 0) {
       let candidate = cleaned.slice(start);
@@ -164,7 +189,6 @@ export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
       if (end > 0) {
         candidate = candidate.slice(0, end + 1);
       } else {
-        // Close open string/object if truncated
         const quoteCount = (candidate.match(/(?<!\\)"/g) || []).length;
         if (quoteCount % 2 === 1) candidate += '"';
         candidate = candidate.replace(/,\s*$/, '') + '}';
@@ -172,7 +196,6 @@ export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
       try {
         return RawExtractionSchema.parse(JSON.parse(candidate));
       } catch {
-        // Fallback: regex extract any completed string fields from truncated JSON
         const pick = (key: string) => {
           const m = cleaned.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`));
           return m ? m[1] : '';
@@ -183,11 +206,16 @@ export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
           )
             ? pick('documentType')
             : 'UNKNOWN',
+          unionName: pick('unionName'),
           banglaName: pick('banglaName'),
           englishName: pick('englishName'),
           isEnglishNameGenerated: /"isEnglishNameGenerated"\s*:\s*true/.test(cleaned),
-          fatherName: pick('fatherName'),
-          motherName: pick('motherName'),
+          fatherNameBangla: pick('fatherNameBangla') || pick('fatherName'),
+          fatherNameEnglish: pick('fatherNameEnglish'),
+          isFatherEnglishGenerated: /"isFatherEnglishGenerated"\s*:\s*true/.test(cleaned),
+          motherNameBangla: pick('motherNameBangla') || pick('motherName'),
+          motherNameEnglish: pick('motherNameEnglish'),
+          isMotherEnglishGenerated: /"isMotherEnglishGenerated"\s*:\s*true/.test(cleaned),
           dob: pick('dob'),
           idNumber: pick('idNumber'),
         };
@@ -210,55 +238,61 @@ export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
   }
 }
 
-async function runGeminiInteraction(
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`REQUEST_TIMEOUT_${ms}MS`)), ms);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function runGeminiGenerateContent(
   apiKey: string,
   model: string,
   base64Image: string,
   mimeType: string,
-  deepScan: boolean
+  deepMode: boolean
 ): Promise<RawExtractionResult> {
-  const ai = new GoogleGenAI({ apiKey, apiVersion: 'v1beta' });
-  const thinkingLevel = deepScan ? 'medium' : 'low';
-  const timeoutMs = deepScan ? 18000 : 12000;
+  const ai = new GoogleGenAI({ apiKey });
+  const timeoutMs = deepMode ? 18000 : 12000;
 
-  const interaction = await ai.interactions.create(
-    {
+  const res = await withTimeout(
+    ai.models.generateContent({
       model,
-      store: false,
-      system_instruction: BD_DOC_SYSTEM_INSTRUCTION,
-      generation_config: {
-        thinking_level: thinkingLevel,
-        // Use >=32768 to prevent Bengali UTF-8 + thinking token truncation
-        max_output_tokens: 32768,
-      },
-      input: [
+      contents: [
         {
-          type: 'text',
-          text: 'Extract JSON.',
-        },
-        {
-          type: 'image',
-          data: base64Image,
-          mime_type: mimeType,
-          ...(deepScan ? { resolution: 'high' as const } : {}),
+          role: 'user',
+          parts: [
+            { inlineData: { data: base64Image, mimeType } },
+            { text: BD_DOC_SYSTEM_INSTRUCTION },
+          ],
         },
       ],
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: BD_DOC_JSON_SCHEMA as unknown as Record<string, unknown>,
+      config: {
+        temperature: 0,
+        maxOutputTokens: 768,
+        responseMimeType: 'application/json',
+        responseSchema: BD_DOC_JSON_SCHEMA as unknown as Record<string, unknown>,
+        mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+        thinkingConfig: {
+          thinkingLevel: deepMode ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+        },
       },
-    },
-    { timeout: timeoutMs, maxRetries: 0 }
+    }),
+    timeoutMs
   );
 
-  const text = interaction.output_text;
-  if (!text) {
+  const text = res.text ?? '';
+  if (!text.trim()) {
     throw new AiProviderError(
       'ডকুমেন্ট থেকে কোনো টেক্সট পাওয়া যায়নি।',
       422,
       'UNREADABLE',
-      `${model}: empty output_text`
+      `${model}: empty text`
     );
   }
 
@@ -283,7 +317,7 @@ async function runOpenRouterFallback(
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 1536,
+      max_tokens: 768,
       messages: [
         { role: 'system', content: BD_DOC_SYSTEM_INSTRUCTION },
         {
@@ -291,13 +325,11 @@ async function runOpenRouterFallback(
           content: [
             {
               type: 'text',
-              text: 'Extract JSON matching: documentType, banglaName, englishName, isEnglishNameGenerated, fatherName, motherName, dob, idNumber.',
+              text: 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, fatherNameEnglish, isFatherEnglishGenerated, motherNameBangla, motherNameEnglish, isMotherEnglishGenerated, dob, idNumber.',
             },
             {
               type: 'image_url',
-              image_url: {
-                url: `data:${mimeType};base64,${base64Image}`,
-              },
+              image_url: { url: `data:${mimeType};base64,${base64Image}` },
             },
           ],
         },
@@ -360,11 +392,16 @@ async function runOcrSpaceBackup(
 
   return {
     documentType: idMatch.length === 17 && !/^\d{3}\s/.test(text) ? 'BIRTH_CERT_DIGITAL' : 'NID',
+    unionName: /বেগমপুর|begampur/i.test(text) ? 'Begampur Union Parishad' : '',
     banglaName: '',
     englishName: nameMatch,
     isEnglishNameGenerated: false,
-    fatherName: '',
-    motherName: '',
+    fatherNameBangla: '',
+    fatherNameEnglish: '',
+    isFatherEnglishGenerated: false,
+    motherNameBangla: '',
+    motherNameEnglish: '',
+    isMotherEnglishGenerated: false,
     dob: dobMatch ? normalizeDob(dobMatch) : '',
     idNumber: idMatch,
   };
@@ -389,7 +426,7 @@ async function runOpenAiCompatibleFallback(
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 1536,
+      max_tokens: 768,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: BD_DOC_SYSTEM_INSTRUCTION },
@@ -398,13 +435,11 @@ async function runOpenAiCompatibleFallback(
           content: [
             {
               type: 'text',
-              text: 'Extract JSON matching: documentType, banglaName, englishName, isEnglishNameGenerated, fatherName, motherName, dob, idNumber.',
+              text: 'Extract JSON matching schema.',
             },
             {
               type: 'image_url',
-              image_url: {
-                url: `data:${mimeType};base64,${base64Image}`,
-              },
+              image_url: { url: `data:${mimeType};base64,${base64Image}` },
             },
           ],
         },
@@ -429,7 +464,25 @@ export async function extractBdDocumentWithAi(
 ): Promise<ScanExtractionResult> {
   const t0 = Date.now();
   const padZero = options.padZero ?? true;
-  const deepScan = options.deepScan ?? false;
+  const deepMode = options.deepScan ?? false;
+
+  // Optional Google Lens engine (Cloud Vision DOCUMENT_TEXT_DETECTION)
+  try {
+    const visionResult = await extractWithGoogleCloudVision(base64Image, padZero);
+    if (visionResult) {
+      return {
+        data: visionResult.data,
+        meta: {
+          elapsedMs: visionResult.elapsedMs,
+          modelUsed: 'google-cloud-vision',
+          keyIndexUsed: 0,
+          deepScan: deepMode,
+        },
+      };
+    }
+  } catch {
+    // Seamlessly fall through to Gemini MEDIA_RESOLUTION_HIGH
+  }
 
   const keys = collectGeminiKeys();
   if (keys.length === 0) {
@@ -441,22 +494,31 @@ export async function extractBdDocumentWithAi(
     );
   }
 
-  const models = deepScan ? DEEP_MODEL_CASCADE : FAST_MODEL_CASCADE;
+  const models = deepMode ? DEEP_MODEL_CASCADE : FAST_MODEL_CASCADE;
   const failureNotes: string[] = [];
   let sawQuota = false;
   let sawAuthOnly = true;
+  let attempts = 0;
+  const MAX_ATTEMPTS = 2;
 
-  for (let keyIndex = 0; keyIndex < keys.length; keyIndex += 1) {
+  for (let keyIndex = 0; keyIndex < keys.length && attempts < MAX_ATTEMPTS; keyIndex += 1) {
+    const keyTag = `key:${keyIndex}`;
+    if (isCoolingDown(keyTag)) continue;
     const apiKey = keys[keyIndex];
 
     for (const model of models) {
+      if (attempts >= MAX_ATTEMPTS) break;
+      const pairTag = `${keyTag}:${model}`;
+      if (isCoolingDown(pairTag)) continue;
+
+      attempts += 1;
       try {
-        const raw = await runGeminiInteraction(
+        const raw = await runGeminiGenerateContent(
           apiKey,
           model,
           base64Image,
           mimeType,
-          deepScan
+          deepMode
         );
         const normalized = normalizeExtractedData(raw, padZero);
 
@@ -471,7 +533,7 @@ export async function extractBdDocumentWithAi(
             'ছবি থেকে নাম, জন্ম তারিখ বা আইডি নম্বর পড়া যায়নি। অনুগ্রহ করে আরও স্পষ্ট ছবি দিন অথবা অফলাইন স্ক্যান ব্যবহার করুন।',
             422,
             'UNREADABLE',
-            `model=${model} key#${keyIndex + 1} returned all empty core fields`
+            `model=${model} key#${keyIndex + 1} returned empty core fields`
           );
         }
 
@@ -481,7 +543,7 @@ export async function extractBdDocumentWithAi(
             elapsedMs: Date.now() - t0,
             modelUsed: model,
             keyIndexUsed: keyIndex + 1,
-            deepScan,
+            deepScan: deepMode,
           },
         };
       } catch (err) {
@@ -489,22 +551,23 @@ export async function extractBdDocumentWithAi(
           throw err;
         }
         const info = classifyProviderError(err);
-        failureNotes.push(`key#${keyIndex + 1}/${model}:${info.status}(${info.detail.slice(0, 90)})`);
+        failureNotes.push(`k${keyIndex + 1}/${model}:${info.status}(${info.detail.slice(0, 90)})`);
 
         if (info.kind === 'auth') {
-          // Bad key: skip remaining models for this key immediately
+          markCooldown(keyTag, 300_000);
           break;
         }
 
         sawAuthOnly = false;
         if (info.kind === 'quota') {
           sawQuota = true;
+          markCooldown(pairTag, 45_000);
         }
       }
     }
   }
 
-  // Optional Free Cloud Backup 1: OpenRouter free vision model
+  // Fallback chain: OpenRouter -> OCR.space -> Custom OpenAI endpoint
   try {
     const openRouterBackup = await runOpenRouterFallback(base64Image, mimeType);
     if (openRouterBackup) {
@@ -514,7 +577,7 @@ export async function extractBdDocumentWithAi(
           elapsedMs: Date.now() - t0,
           modelUsed: process.env.OPENROUTER_MODEL?.trim() || 'openrouter-free',
           keyIndexUsed: 0,
-          deepScan,
+          deepScan: deepMode,
         },
       };
     }
@@ -522,7 +585,6 @@ export async function extractBdDocumentWithAi(
     failureNotes.push(`openrouter:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
   }
 
-  // Optional Free Cloud Backup 2: OCR.space
   try {
     const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType);
     if (ocrBackup) {
@@ -540,7 +602,6 @@ export async function extractBdDocumentWithAi(
     failureNotes.push(`ocr-space:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
   }
 
-  // Optional OpenAI-compatible fallback
   try {
     const oaiBackup = await runOpenAiCompatibleFallback(base64Image, mimeType);
     if (oaiBackup) {
@@ -558,11 +619,12 @@ export async function extractBdDocumentWithAi(
     failureNotes.push(`oai-fallback:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
   }
 
-  const debugSummary = failureNotes.join(' | ').slice(0, 450);
+  const debugSummary =
+    failureNotes.join(' | ').slice(0, 450) || 'All configured keys/models are cooling down.';
 
-  if (sawAuthOnly) {
+  if (sawAuthOnly && failureNotes.length > 0) {
     throw new AiProviderError(
-      'Gemini API কী সঠিক নয় বা এই প্ল্যাটফর্মে অনুমোদিত নয়। অনুগ্রহ করে Google AI Studio (aistudio.google.com/apikey) থেকে একটি "AIza..." কী যোগ করুন অথবা নিচের অফলাইন স্ক্যান ব্যবহার করুন।',
+      'Gemini API কী সঠিক নয় বা অনুমোদিত নয়। অনুগ্রহ করে Google AI Studio (aistudio.google.com/apikey) থেকে একটি "AIza..." কী যোগ করুন অথবা নিচের অফলাইন স্ক্যান ব্যবহার করুন।',
       401,
       'INVALID_KEY',
       debugSummary
@@ -571,7 +633,7 @@ export async function extractBdDocumentWithAi(
 
   if (sawQuota) {
     throw new AiProviderError(
-      'ফ্রি API কোটা আপাতত শেষ হয়েছে। অনুগ্রহ করে নতুন API কী যোগ করুন অথবা নিচের "অফলাইন স্ক্যান" ব্যবহার করুন।',
+      'ফ্রি API কোটা আপাতত শেষ হয়েছে। কয়েক সেকেন্ড পর চেষ্টা করুন অথবা নিচের অফলাইন বাংলা+ইংরেজি স্ক্যান ব্যবহার করুন।',
       429,
       'QUOTA_EXCEEDED',
       debugSummary
@@ -579,7 +641,7 @@ export async function extractBdDocumentWithAi(
   }
 
   throw new AiProviderError(
-    'AI সার্ভার থেকে উত্তর পাওয়া যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন অথবা নিচের "অফলাইন স্ক্যান" ব্যবহার করুন।',
+    'AI সার্ভার থেকে দ্রুত উত্তর পাওয়া যায়নি। নিচে ডিবাগ বিবরণ দেখুন বা অফলাইন স্ক্যান ব্যবহার করুন।',
     502,
     'UPSTREAM_BUSY',
     debugSummary

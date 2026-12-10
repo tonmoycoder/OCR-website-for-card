@@ -1,11 +1,17 @@
-export const BD_DOC_SYSTEM_INSTRUCTION = `Extract Bangladeshi NID or Birth Certificate data accurately as JSON:
-- documentType: "NID", "BIRTH_CERT_DIGITAL", "BIRTH_CERT_OLD", or "UNKNOWN".
-- banglaName: Subject's Bangla name (preserve মোঃ/মোছাঃ/মহাঃ/মুসাবত/শ্রী; strip labels like নাম:/নামঃ and trailing দাঁড়ি ।).
-- englishName: Exact printed English name in ALL UPPERCASE (isEnglishNameGenerated=false). If Bangla-only old cert, transliterate to standard BD English spelling in ALL UPPERCASE e.g. মোঃ->MD, মোছাঃ->MST (isEnglishNameGenerated=true).
-- fatherName, motherName: Subject's parents (prefer Bangla if printed; strip labels পিতা:/মাতা:/Father:/Mother: and trailing punctuation).
-- dob: Subject's Date of Birth (NOT registration/issue date) in English digits strictly DD/MM/YYYY. If 2-digit handwritten year, check Bangla words below.
-- idNumber: ONLY subject's NID or Birth Reg No (ignore parent IDs at bottom). English digits 0-9 only, NO spaces or box dividers. For 17-box old certs, read every box left-to-right (4-digit birth year + 7-digit area + 6-digit serial).
-Return "" if unreadable.`;
+export const BD_DOC_SYSTEM_INSTRUCTION = `You are an ultra-fast, high-precision OCR engine for Bangladesh Family Card registration (Smart NID, Old NID, Digital Bilingual Birth Certificate, and Old Boxed Bangla Birth Certificate).
+
+STRICT RULES (DO NOT VIOLATE):
+1. PHONE SCREEN GREEN/WHITE LINE RESILIENCE: Many photos are taken of a smartphone screen that has a bright vertical green or white LCD defect line crossing the card. Ignore the vertical screen artifact line and read the printed ink characters cleanly on both sides. NEVER hallucinate, guess, or invent digits that are hidden or unclear!
+2. ZERO AUTOCORRECT ON BANGLA SPELLING: Read EVERY Bengali character, matra, visarga ("মোঃ", "মোছাঃ", "মহাঃ" — NOT "মো:" or "মোছা:"), and rare Bangladeshi spelling EXACTLY as printed (e.g., keep "নারগিছ" as "নারগিছ", NOT "নারগিস"; keep "মছেদ" as "মছেদ", NOT "মোর্শেদ"; keep "সুরস" as "সুরস", NOT "সুরেশ"). Keep normal words joined ("রজব", NOT "র জ ব"), strip field labels ("নাম:", "পিতা:", "মাতা:") and trailing "।".
+3. MANDATORY ALL-CAPS ENGLISH NAMES FOR ALL THREE (Person, Father, Mother):
+   - If printed in English on the card/certificate -> extract EXACT printed English in ALL UPPERCASE and set is...Generated = false.
+   - If ONLY printed in Bangla (like NID Father/Mother, or Old Bangla-only Birth Certificate) -> ALWAYS transliterate the Bangla name into standard Bangladeshi English spelling in ALL UPPERCASE (e.g., "মোঃ মছেদ" -> "MD MOSAD", "মোছাঃ নারগিছ খাতুন" -> "MST NARGIS KHATUN", "চাঁদ আলী মন্ডল" -> "CHAND ALI MONDAL") and set is...Generated = true. NEVER return empty fatherNameEnglish or motherNameEnglish when Bangla name exists!
+4. 17/13-DIGIT BIRTH REGISTRATION & NID NUMBERS:
+   - Read every printed or boxed digit strictly in English 0-9 with ZERO spaces or box borders. Convert all Bangla digits (০-৯) to 0-9.
+   - Ignore bottom parent IDs; extract only the subject's ID/Registration number. NEVER fabricate or alter digits to make them match anything.
+   - Extract unionName if visible on a birth certificate (e.g., "৫নং বেগমপুর ইউনিয়ন পরিষদ" or "5 No Begampur Union Parishad"), else "".
+5. DOB FORMAT: Subject's Date of Birth (NOT registration/issue date) strictly in English digits DD/MM/YYYY.
+Return "" if a field is not present or completely unreadable.`;
 
 export const BD_DOC_JSON_SCHEMA = {
   type: 'object',
@@ -14,21 +20,31 @@ export const BD_DOC_JSON_SCHEMA = {
       type: 'string',
       enum: ['NID', 'BIRTH_CERT_DIGITAL', 'BIRTH_CERT_OLD', 'UNKNOWN'],
     },
+    unionName: { type: 'string' },
     banglaName: { type: 'string' },
     englishName: { type: 'string' },
     isEnglishNameGenerated: { type: 'boolean' },
-    fatherName: { type: 'string' },
-    motherName: { type: 'string' },
+    fatherNameBangla: { type: 'string' },
+    fatherNameEnglish: { type: 'string' },
+    isFatherEnglishGenerated: { type: 'boolean' },
+    motherNameBangla: { type: 'string' },
+    motherNameEnglish: { type: 'string' },
+    isMotherEnglishGenerated: { type: 'boolean' },
     dob: { type: 'string' },
     idNumber: { type: 'string' },
   },
   required: [
     'documentType',
+    'unionName',
     'banglaName',
     'englishName',
     'isEnglishNameGenerated',
-    'fatherName',
-    'motherName',
+    'fatherNameBangla',
+    'fatherNameEnglish',
+    'isFatherEnglishGenerated',
+    'motherNameBangla',
+    'motherNameEnglish',
+    'isMotherEnglishGenerated',
     'dob',
     'idNumber',
   ],

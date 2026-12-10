@@ -30,7 +30,6 @@ describe('binarizeGrayscaleBuffer', () => {
     for (let y = 0; y < h; y += 1) {
       for (let x = 0; x < w; x += 1) {
         const idx = (y * w + x) * 4;
-        // Dark text square in center, light gray watermark around it
         const isInk = x >= 10 && x <= 20 && y >= 10 && y <= 20;
         const val = isInk ? 25 : 210;
         rgba[idx] = val;
@@ -41,17 +40,13 @@ describe('binarizeGrayscaleBuffer', () => {
     }
 
     const out = binarizeGrayscaleBuffer(rgba, w, h);
-    // Center ink pixel should be 0
-    const centerIdx = (15 * w + 15) * 4;
-    expect(out[centerIdx]).toBe(0);
-    // Watermark/background pixel should be 255
-    const bgIdx = (2 * w + 2) * 4;
-    expect(out[bgIdx]).toBe(255);
+    expect(out[(15 * w + 15) * 4]).toBe(0);
+    expect(out[(2 * w + 2) * 4]).toBe(255);
   });
 });
 
 describe('mergeDualPassOcrResults', () => {
-  it('merges Pass 1 English/ID with Pass 2 Bangla names cleanly', () => {
+  it('merges Pass 1 English/ID with Pass 2 Bangla names and generates parent English names', () => {
     const engText = `Government of the People's Republic of Bangladesh
 National ID Card
 Name: MD BADUR UDDIN
@@ -67,23 +62,29 @@ NID No: 19S 13B 6794`;
     expect(merged.banglaName).toBe('মোঃ বদর উদ্দিন');
     expect(merged.englishName).toBe('MD BADUR UDDIN');
     expect(merged.isEnglishNameGenerated).toBe(false);
-    expect(merged.fatherName).toBe('চাঁদ আলী মন্ডল');
-    expect(merged.motherName).toBe('খোদেজা খাতুন');
+    expect(merged.fatherNameBangla).toBe('চাঁদ আলী মন্ডল');
+    expect(merged.fatherNameEnglish).toBe('CHAND ALI MONDAL');
+    expect(merged.isFatherEnglishGenerated).toBe(true);
+    expect(merged.motherNameBangla).toBe('খোদেজা খাতুন');
+    expect(merged.motherNameEnglish).toBe('KHODEJA KHATUN');
+    expect(merged.isMotherEnglishGenerated).toBe(true);
     expect(merged.dob).toBe('12/07/1953');
     expect(merged.idNumber).toBe('1951386794');
   });
 
-  it('auto-transliterates Bangla name when English name is absent (old Bangla BRC)', () => {
+  it('auto-transliterates all 3 names in UPPERCASE when English names are absent', () => {
     const engText = `2015 1812 3231 02785
 23/01/2015`;
-    const benText = `নাম: মোঃ নাইম ইসলাম
-পিতার নাম: মোঃ আনারুল হক
-মাতার নাম: মোছাঃ ফাতেমা খাতুন`;
+    const benText = `নাম: মোছাঃ জামিলা আক্তার
+পিতার নাম: মোঃ জামাল উদ্দীন
+মাতার নাম: মোছাঃ বেলী খাতুন`;
 
     const merged = mergeDualPassOcrResults(engText, benText, true);
-    expect(merged.banglaName).toBe('মোঃ নাইম ইসলাম');
-    expect(merged.englishName).toBe('MD NAIM ISLAM');
+    expect(merged.banglaName).toBe('মোছাঃ জামিলা আক্তার');
+    expect(merged.englishName).toBe('MST JAMILA AKTER');
     expect(merged.isEnglishNameGenerated).toBe(true);
+    expect(merged.fatherNameEnglish).toBe('MD JAMAL UDDIN');
+    expect(merged.motherNameEnglish).toBe('MST BELI KHATUN');
     expect(merged.dob).toBe('23/01/2015');
     expect(merged.idNumber).toBe('20151812323102785');
   });

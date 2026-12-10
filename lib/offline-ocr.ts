@@ -6,6 +6,12 @@ import {
   toEnglishDigits,
   type ExtractedPersonData,
 } from './normalize-bd-doc';
+import {
+  repairBrokenBanglaSpacing,
+  transliterateBanglaNameToEnglish,
+} from './transliterate';
+
+export { transliterateBanglaNameToEnglish as transliterateBanglaToEnglish };
 
 export interface OfflineOcrResult {
   data: ExtractedPersonData;
@@ -13,136 +19,6 @@ export interface OfflineOcrResult {
   rawTextBen: string;
   elapsedMs: number;
   usedBanglaPass: boolean;
-}
-
-const BD_WORD_MAP: Record<string, string> = {
-  'মোঃ': 'Md',
-  'মো:': 'Md',
-  'মোহাঃ': 'Md',
-  'মোছাঃ': 'Mst',
-  'মোছা:': 'Mst',
-  'মহাঃ': 'Maha',
-  'মুসাবত': 'Musabbat',
-  'শ্রী': 'Sri',
-  'নাইম': 'Naim',
-  'নাঈম': 'Naim',
-  'ইসলাম': 'Islam',
-  'হোসেন': 'Hossain',
-  'হোসাইন': 'Hossain',
-  'খাতুন': 'Khatun',
-  'আক্তার': 'Akter',
-  'আখতার': 'Akter',
-  'রহমান': 'Rahman',
-  'আহমেদ': 'Ahmed',
-  'উদ্দিন': 'Uddin',
-  'উদ্দীন': 'Uddin',
-  'আলী': 'Ali',
-  'বেগম': 'Begum',
-  'হক': 'Haque',
-  'মিয়া': 'Mia',
-  'মিয়া': 'Mia',
-  'বদর': 'Badur',
-  'ফরহাদ': 'Farhad',
-  'সহিব': 'Sahib',
-  'লাবনী': 'Laboni',
-  'ফাতেমা': 'Fatema',
-  'পারভীন': 'Parvin',
-  'রওশনারা': 'Roushanara',
-  'জান্নাতুল': 'Jannatul',
-  'মাওয়া': 'Mawya',
-  'মাওয়া': 'Mawya',
-  'রোজা': 'Roza',
-  'রাসেল': 'Rasel',
-  'হাসিব': 'Hasib',
-  'রেহেনা': 'Rehena',
-  'হাবিবুর': 'Habibur',
-  'জামিলা': 'Jamila',
-  'মতিয়ার': 'Matiar',
-  'মতিয়ার': 'Matiar',
-  'আনারুল': 'Anarul',
-  'চাঁদ': 'Chand',
-  'মন্ডল': 'Mondol',
-  'মণ্ডল': 'Mondol',
-  'খোদেজা': 'Khodeja',
-  'শেখ': 'Sheikh',
-  'খান': 'Khan',
-  'চৌধুরী': 'Chowdhury',
-};
-
-const BN_CONSONANTS: Record<string, string> = {
-  'ক': 'k', 'খ': 'kh', 'গ': 'g', 'ঘ': 'gh', 'ঙ': 'ng',
-  'চ': 'ch', 'ছ': 'chh', 'জ': 'j', 'ঝ': 'jh', 'ঞ': 'n',
-  'ট': 't', 'ঠ': 'th', 'ড': 'd', 'ঢ': 'dh', 'ণ': 'n',
-  'ত': 't', 'থ': 'th', 'দ': 'd', 'ধ': 'dh', 'ন': 'n',
-  'প': 'p', 'ফ': 'f', 'ব': 'b', 'ভ': 'bh', 'ম': 'm',
-  'য': 'j', 'র': 'r', 'ল': 'l', 'শ': 'sh', 'ষ': 'sh',
-  'স': 's', 'হ': 'h', 'ড়': 'r', 'ড়': 'r', 'ঢ়': 'rh', 'ঢ়': 'rh',
-  'য়': 'y', 'য়': 'y', 'ৎ': 't',
-};
-
-const BN_INDEP_VOWELS: Record<string, string> = {
-  'অ': 'a', 'আ': 'a', 'ই': 'i', 'ঈ': 'i', 'উ': 'u', 'ঊ': 'u',
-  'ঋ': 'ri', 'এ': 'e', 'ঐ': 'oi', 'ও': 'o', 'ঔ': 'ou',
-};
-
-const BN_MATRAS: Record<string, string> = {
-  'া': 'a', 'ি': 'i', 'ী': 'i', 'ু': 'u', 'ূ': 'u',
-  'ৃ': 'ri', 'ে': 'e', 'ৈ': 'oi', 'ো': 'o', 'ৌ': 'ou',
-};
-
-function transliterateWordPhonetic(word: string): string {
-  const chars = Array.from(word);
-  let out = '';
-  for (let i = 0; i < chars.length; i += 1) {
-    const ch = chars[i];
-    const next = chars[i + 1];
-
-    if (BN_INDEP_VOWELS[ch]) {
-      out += BN_INDEP_VOWELS[ch];
-      continue;
-    }
-
-    if (BN_CONSONANTS[ch]) {
-      out += BN_CONSONANTS[ch];
-      if (next === '্') {
-        i += 1; // suppress inherent vowel in conjunct
-      } else if (next && BN_MATRAS[next]) {
-        out += BN_MATRAS[next];
-        i += 1;
-      } else if (next && !['ং', 'ঃ', 'ঁ'].includes(next) && i < chars.length - 1) {
-        out += 'a';
-      }
-      continue;
-    }
-
-    if (ch === 'ং') out += 'ng';
-    else if (ch === 'ঃ') out += 'h';
-    else if (ch === 'ঁ') out += 'n';
-    else if (/[a-zA-Z0-9]/.test(ch)) out += ch;
-  }
-
-  if (!out) return '';
-  return out.charAt(0).toUpperCase() + out.slice(1);
-}
-
-/**
- * Transliterates a Bangla name into standard Bangladeshi English spelling.
- */
-export function transliterateBanglaToEnglish(banglaName: string): string {
-  const cleaned = cleanNameField(banglaName);
-  if (!cleaned) return '';
-
-  return cleaned
-    .split(/\s+/)
-    .map((token) => {
-      const normalized = token.replace(/[.,।]+$/g, '');
-      if (BD_WORD_MAP[token]) return BD_WORD_MAP[token];
-      if (BD_WORD_MAP[normalized]) return BD_WORD_MAP[normalized];
-      return transliterateWordPhonetic(normalized);
-    })
-    .filter(Boolean)
-    .join(' ')
-    .toUpperCase();
 }
 
 /**
@@ -180,7 +56,6 @@ export function binarizeGrayscaleBuffer(
     hist[y] += 1;
   }
 
-  // Adaptive contrast stretch using 2nd and 98th luminance percentiles
   const lowTarget = Math.floor(total * 0.02);
   const highTarget = Math.floor(total * 0.98);
   let acc = 0;
@@ -206,7 +81,6 @@ export function binarizeGrayscaleBuffer(
     stretched[i] = val < 0 ? 0 : val > 255 ? 255 : val;
   }
 
-  // Integral image for fast local adaptive thresholding
   const integral = new Float64Array((width + 1) * (height + 1));
   const rowStride = width + 1;
   for (let y = 1; y <= height; y += 1) {
@@ -340,7 +214,7 @@ function extractDobFromText(text: string): string {
 }
 
 /**
- * Merges Dual-Pass Tesseract outputs (Pass 1 English + Pass 2 Bangla+English) into structured BD document fields.
+ * Merges Dual-Pass Tesseract outputs (Pass 1 English + Pass 2 Bangla+English) into 8-field BD document data.
  */
 export function mergeDualPassOcrResults(
   engText: string,
@@ -362,22 +236,36 @@ export function mergeDualPassOcrResults(
   const rawDob = extractDobFromText(engText) || extractDobFromText(benEngText);
   const dob = rawDob ? normalizeDob(rawDob, padZero) : '';
 
-  // Extract English Name from Pass 1 (or Pass 2)
+  const hasBanglaChars = (s: string) => /[\u0980-\u09FF]/.test(s);
+
   let englishName = '';
+  let fatherNameEnglish = '';
+  let motherNameEnglish = '';
+
   for (const lines of [engLines, benLines]) {
     for (let i = 0; i < lines.length; i += 1) {
-      const m = lines[i].match(/^Name\s*[:\-]?\s*(.+)$/i);
-      if (m?.[1] && /[A-Za-z]{2,}/.test(m[1])) {
-        englishName = cleanNameField(m[1]);
-        break;
-      }
-      if (/^Name\s*[:\-]?$/i.test(lines[i]) && lines[i + 1] && /[A-Za-z]{2,}/.test(lines[i + 1])) {
-        englishName = cleanNameField(lines[i + 1]);
-        break;
+      const line = lines[i];
+      const next = lines[i + 1] ?? '';
+
+      if (!englishName && /^Name\s*[:\-]?/i.test(line)) {
+        const val = cleanNameField(line) || cleanNameField(next);
+        if (val && /[A-Za-z]{2,}/.test(val) && !hasBanglaChars(val)) {
+          englishName = val;
+        }
+      } else if (!fatherNameEnglish && /^Father(?:'s Name)?\s*[:\-]?/i.test(line)) {
+        const val = cleanNameField(line) || cleanNameField(next);
+        if (val && /[A-Za-z]{2,}/.test(val) && !hasBanglaChars(val)) {
+          fatherNameEnglish = val;
+        }
+      } else if (!motherNameEnglish && /^Mother(?:'s Name)?\s*[:\-]?/i.test(line)) {
+        const val = cleanNameField(line) || cleanNameField(next);
+        if (val && /[A-Za-z]{2,}/.test(val) && !hasBanglaChars(val)) {
+          motherNameEnglish = val;
+        }
       }
     }
-    if (englishName) break;
   }
+
   if (!englishName) {
     const upperLine = engLines.find(
       (l) =>
@@ -387,34 +275,33 @@ export function mergeDualPassOcrResults(
     if (upperLine) englishName = cleanNameField(upperLine);
   }
 
-  // Extract Bangla Name, Father, Mother from Pass 2 (ben+eng)
   let banglaName = '';
-  let fatherName = '';
-  let motherName = '';
-
-  const hasBanglaChars = (s: string) => /[\u0980-\u09FF]/.test(s);
+  let fatherNameBangla = '';
+  let motherNameBangla = '';
 
   for (let i = 0; i < benLines.length; i += 1) {
     const line = benLines[i];
     if (!banglaName && /^(?:নাম|Name)\s*[:ঃ\-]?/i.test(line)) {
-      const candidate = cleanNameField(line) || (benLines[i + 1] ? cleanNameField(benLines[i + 1]) : '');
+      const candidate =
+        cleanNameField(line) || (benLines[i + 1] ? cleanNameField(benLines[i + 1]) : '');
       if (candidate && hasBanglaChars(candidate)) {
-        banglaName = candidate;
+        banglaName = repairBrokenBanglaSpacing(candidate);
       }
-    } else if (!fatherName && /^(?:পিতার নাম|পিতা|Father(?:'s Name)?)\s*[:ঃ\-]?/i.test(line)) {
-      const candidate = cleanNameField(line) || (benLines[i + 1] ? cleanNameField(benLines[i + 1]) : '');
-      if (candidate && !/^(?:জন্ম|জাতীয়|Nationality)/i.test(candidate)) {
-        fatherName = candidate;
+    } else if (!fatherNameBangla && /^(?:পিতার নাম|পিতা)\s*[:ঃ\-]?/.test(line)) {
+      const candidate =
+        cleanNameField(line) || (benLines[i + 1] ? cleanNameField(benLines[i + 1]) : '');
+      if (candidate && hasBanglaChars(candidate) && !/^(?:জন্ম|জাতীয়)/.test(candidate)) {
+        fatherNameBangla = repairBrokenBanglaSpacing(candidate);
       }
-    } else if (!motherName && /^(?:মাতার নাম|মাতা|Mother(?:'s Name)?)\s*[:ঃ\-]?/i.test(line)) {
-      const candidate = cleanNameField(line) || (benLines[i + 1] ? cleanNameField(benLines[i + 1]) : '');
-      if (candidate && !/^(?:জন্ম|জাতীয়|Nationality)/i.test(candidate)) {
-        motherName = candidate;
+    } else if (!motherNameBangla && /^(?:মাতার নাম|মাতা)\s*[:ঃ\-]?/.test(line)) {
+      const candidate =
+        cleanNameField(line) || (benLines[i + 1] ? cleanNameField(benLines[i + 1]) : '');
+      if (candidate && hasBanglaChars(candidate) && !/^(?:জন্ম|জাতীয়)/.test(candidate)) {
+        motherNameBangla = repairBrokenBanglaSpacing(candidate);
       }
     }
   }
 
-  // Fallback Bangla name line if label missed
   if (!banglaName) {
     const bnLine = benLines.find(
       (l) =>
@@ -422,16 +309,15 @@ export function mergeDualPassOcrResults(
         /(?:মোঃ|মোছাঃ|মহাঃ|শ্রী)/.test(l) &&
         !/(?:পিতা|মাতা|গণপ্রজাতন্ত্রী|সরকার|পরিচয়পত্র|নিবন্ধন|জন্ম)/.test(l)
     );
-    if (bnLine) banglaName = cleanNameField(bnLine);
-  }
-
-  let isEnglishNameGenerated = false;
-  if (!englishName && banglaName) {
-    englishName = transliterateBanglaToEnglish(banglaName);
-    isEnglishNameGenerated = Boolean(englishName);
+    if (bnLine) banglaName = repairBrokenBanglaSpacing(cleanNameField(bnLine));
   }
 
   const combinedText = `${engText}\n${benEngText}`;
+  const unionMatch =
+    combinedText
+      .split(/\r?\n/)
+      .find((l) => /ইউনিয়ন|Union|বেগমপুর|begampur/i.test(l))
+      ?.trim() ?? '';
   const documentType =
     idNumber.length === 17 && !/NID|National ID/i.test(combinedText)
       ? /Birth Registration/i.test(combinedText)
@@ -441,14 +327,20 @@ export function mergeDualPassOcrResults(
         ? 'NID'
         : 'UNKNOWN';
 
+  // normalizeExtractedData runs double-layer transliteration for Person, Father, and Mother!
   const result = normalizeExtractedData(
     {
       documentType,
+      unionName: unionMatch,
       banglaName,
       englishName,
-      isEnglishNameGenerated,
-      fatherName,
-      motherName,
+      isEnglishNameGenerated: !englishName && Boolean(banglaName),
+      fatherNameBangla,
+      fatherNameEnglish,
+      isFatherEnglishGenerated: !fatherNameEnglish && Boolean(fatherNameBangla),
+      motherNameBangla,
+      motherNameEnglish,
+      isMotherEnglishGenerated: !motherNameEnglish && Boolean(motherNameBangla),
       dob,
       idNumber,
     },
@@ -481,10 +373,16 @@ export async function runOfflineTesseractOcr(
   const preprocessedCanvas = await preprocessForOfflineOcr(imageBlob);
   const { createWorker } = await import('tesseract.js');
 
+  const workerConfig = {
+    langPath: 'https://tessdata.projectnaptha.com/4.0.0',
+    cacheMethod: 'write',
+  };
+
   // Pass 1: Crisp English & Digit extraction (0% -> 45%)
   let rawTextEng = '';
   onProgress?.(10, 'Pass 1: ইংরেজি ও নম্বর স্ক্যান (eng)...');
   const engWorker = await createWorker('eng', 1, {
+    ...workerConfig,
     logger: (msg) => {
       if (msg.status === 'recognizing text' && typeof msg.progress === 'number') {
         onProgress?.(10 + Math.round(msg.progress * 35), 'Pass 1: ইংরেজি ও নম্বর স্ক্যান...');
@@ -498,12 +396,13 @@ export async function runOfflineTesseractOcr(
     await engWorker.terminate();
   }
 
-  // Pass 2: Bangla + English keyword extraction (45% -> 100%)
+  // Pass 2: Bangla + English keyword extraction (45% -> 100%, IndexedDB cached)
   let rawTextBen = '';
   let usedBanglaPass = false;
   onProgress?.(50, 'Pass 2: বাংলা নাম ও পিতা-মাতা স্ক্যান (ben+eng)...');
   try {
     const benWorker = await createWorker('ben+eng', 1, {
+      ...workerConfig,
       logger: (msg) => {
         if (msg.status === 'recognizing text' && typeof msg.progress === 'number') {
           onProgress?.(
@@ -521,7 +420,6 @@ export async function runOfflineTesseractOcr(
       await benWorker.terminate();
     }
   } catch {
-    // Keep Pass 1 results cleanly if ben traineddata fails offline
     usedBanglaPass = false;
   }
 

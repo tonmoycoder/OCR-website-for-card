@@ -15,35 +15,45 @@ import {
   ScanSearch,
   ScanText,
   Sun,
+  Users,
   WifiOff,
   Zap,
 } from 'lucide-react';
 import { CaptureZone } from '@/components/CaptureZone';
 import { CropModal } from '@/components/CropModal';
+import { FamilyDrawer, type FamilyMemberItem } from '@/components/FamilyDrawer';
 import { HistoryDrawer, type ScanHistoryItem } from '@/components/HistoryDrawer';
 import { PinGate } from '@/components/PinGate';
 import { ResultCard } from '@/components/ResultCard';
 import { ResultSkeleton } from '@/components/ResultSkeleton';
 import { processImageForScan, type ProcessedImageResult } from '@/lib/compress-image';
-import { normalizeDob, type ExtractedPersonData } from '@/lib/normalize-bd-doc';
+import {
+  normalizeDob,
+  normalizeExtractedData,
+  type ExtractedPersonData,
+} from '@/lib/normalize-bd-doc';
 import { runOfflineTesseractOcr } from '@/lib/offline-ocr';
 
 const HISTORY_STORAGE_KEY = 'bd-docscan-history-v1';
+const FAMILY_STORAGE_KEY = 'bd-docscan-family-v1';
 const MAX_HISTORY_ITEMS = 15;
-const HISTORY_EVENT = 'bd-docscan-history-change';
+const STORAGE_EVENT = 'bd-docscan-storage-change';
 const EMPTY_HISTORY: ScanHistoryItem[] = [];
+const EMPTY_FAMILY: FamilyMemberItem[] = [];
 
 let cachedHistoryRaw: string | null = null;
 let cachedHistoryItems: ScanHistoryItem[] = EMPTY_HISTORY;
+let cachedFamilyRaw: string | null = null;
+let cachedFamilyItems: FamilyMemberItem[] = EMPTY_FAMILY;
 
 const emptySubscribe = () => () => {};
 
-function subscribeHistory(callback: () => void) {
+function subscribeStorage(callback: () => void) {
   window.addEventListener('storage', callback);
-  window.addEventListener(HISTORY_EVENT, callback);
+  window.addEventListener(STORAGE_EVENT, callback);
   return () => {
     window.removeEventListener('storage', callback);
-    window.removeEventListener(HISTORY_EVENT, callback);
+    window.removeEventListener(STORAGE_EVENT, callback);
   };
 }
 
@@ -65,6 +75,25 @@ function getHistorySnapshot(): ScanHistoryItem[] {
     return cachedHistoryItems;
   } catch {
     return EMPTY_HISTORY;
+  }
+}
+
+function getFamilySnapshot(): FamilyMemberItem[] {
+  try {
+    const raw = localStorage.getItem(FAMILY_STORAGE_KEY);
+    if (raw === cachedFamilyRaw) {
+      return cachedFamilyItems;
+    }
+    cachedFamilyRaw = raw;
+    if (!raw) {
+      cachedFamilyItems = EMPTY_FAMILY;
+      return cachedFamilyItems;
+    }
+    const parsed = JSON.parse(raw) as FamilyMemberItem[];
+    cachedFamilyItems = Array.isArray(parsed) ? parsed : EMPTY_FAMILY;
+    return cachedFamilyItems;
+  } catch {
+    return EMPTY_FAMILY;
   }
 }
 
@@ -91,16 +120,22 @@ export default function HomePage() {
     () => false
   );
   const history = useSyncExternalStore(
-    subscribeHistory,
+    subscribeStorage,
     getHistorySnapshot,
     () => EMPTY_HISTORY
+  );
+  const familyMembers = useSyncExternalStore(
+    subscribeStorage,
+    getFamilySnapshot,
+    () => EMPTY_FAMILY
   );
 
   const [pinRequired, setPinRequired] = useState(false);
   const [pinUnlocked, setPinUnlocked] = useState(true);
 
   const [padZero, setPadZero] = useState(true);
-  const [quickScan, setQuickScan] = useState(false);
+  // Zero extra step by default: scan starts immediately on selection, with 1-tap Crop in preview bar
+  const [quickScan, setQuickScan] = useState(true);
   const [pendingCropUrl, setPendingCropUrl] = useState<string | null>(null);
   const [previewInfo, setPreviewInfo] = useState<{
     previewUrl: string;
@@ -120,9 +155,12 @@ export default function HomePage() {
   const [error, setError] = useState<ScanErrorState | null>(null);
   const [showDebug, setShowDebug] = useState(false);
   const [result, setResult] = useState<ExtractedPersonData | null>(null);
+  const [activeScanKey, setActiveScanKey] = useState<string>('initial');
   const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
+  const [addedFamilyScanKey, setAddedFamilyScanKey] = useState<string | null>(null);
 
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [familyOpen, setFamilyOpen] = useState(false);
 
   useEffect(() => {
     fetch('/api/auth')
@@ -144,7 +182,19 @@ export default function HomePage() {
       cachedHistoryRaw = serialized;
       cachedHistoryItems = items;
       localStorage.setItem(HISTORY_STORAGE_KEY, serialized);
-      window.dispatchEvent(new Event(HISTORY_EVENT));
+      window.dispatchEvent(new Event(STORAGE_EVENT));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, []);
+
+  const persistFamily = useCallback((items: FamilyMemberItem[]) => {
+    try {
+      const serialized = JSON.stringify(items);
+      cachedFamilyRaw = serialized;
+      cachedFamilyItems = items;
+      localStorage.setItem(FAMILY_STORAGE_KEY, serialized);
+      window.dispatchEvent(new Event(STORAGE_EVENT));
     } catch {
       // Ignore storage quota issues
     }
@@ -212,14 +262,17 @@ export default function HomePage() {
         }
 
         const totalClientMs = Math.round(performance.now() - tClient0);
+        const scanId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const newItem: ScanHistoryItem = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: scanId,
           scannedAt: new Date().toISOString(),
           data: payload.data,
         };
 
         setResult(payload.data);
-        setActiveHistoryId(newItem.id);
+        setActiveScanKey(scanId);
+        setActiveHistoryId(scanId);
+        setAddedFamilyScanKey(null);
         setPreviewInfo((prev) =>
           prev
             ? {
@@ -236,7 +289,8 @@ export default function HomePage() {
       } catch (err) {
         setError({
           code: 'NETWORK_ERROR',
-          message: 'সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন অথবা অফলাইন স্ক্যান ব্যবহার করুন।',
+          message:
+            'সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন অথবা অফলাইন স্ক্যান ব্যবহার করুন।',
           debug: err instanceof Error ? err.message : 'Fetch failed',
         });
       } finally {
@@ -307,14 +361,17 @@ export default function HomePage() {
         }
       );
 
+      const scanId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       const newItem: ScanHistoryItem = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: scanId,
         scannedAt: new Date().toISOString(),
         data: offline.data,
       };
 
       setResult(offline.data);
-      setActiveHistoryId(newItem.id);
+      setActiveScanKey(scanId);
+      setActiveHistoryId(scanId);
+      setAddedFamilyScanKey(null);
       setPreviewInfo((prev) =>
         prev
           ? {
@@ -349,6 +406,17 @@ export default function HomePage() {
     }
   }
 
+  function handleAddToFamily() {
+    if (!result) return;
+    const member: FamilyMemberItem = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      addedAt: new Date().toISOString(),
+      data: result,
+    };
+    persistFamily([...familyMembers, member]);
+    setAddedFamilyScanKey(activeScanKey);
+  }
+
   function handleTogglePadZero() {
     const nextPad = !padZero;
     setPadZero(nextPad);
@@ -372,6 +440,7 @@ export default function HomePage() {
     });
     setLastProcessed(null);
     setActiveHistoryId(null);
+    setAddedFamilyScanKey(null);
     setScanning(false);
     setOfflineRunning(false);
   }
@@ -400,11 +469,11 @@ export default function HomePage() {
         items={history}
         onClose={() => setHistoryOpen(false)}
         onSelect={(item) => {
-          setResult({
-            ...item.data,
-            dob: item.data.dob ? normalizeDob(item.data.dob, padZero) : '',
-          });
+          const migrated = normalizeExtractedData(item.data, padZero);
+          setResult(migrated);
+          setActiveScanKey(item.id);
           setActiveHistoryId(item.id);
+          setAddedFamilyScanKey(null);
           setError(null);
           setShowDebug(false);
           setPreviewInfo((prev) => {
@@ -425,11 +494,33 @@ export default function HomePage() {
         }}
       />
 
+      <FamilyDrawer
+        open={familyOpen}
+        members={familyMembers}
+        onClose={() => setFamilyOpen(false)}
+        onSelect={(member) => {
+          const migrated = normalizeExtractedData(member.data, padZero);
+          setResult(migrated);
+          setActiveScanKey(member.id);
+          setActiveHistoryId(null);
+          setAddedFamilyScanKey(member.id);
+          setError(null);
+          setShowDebug(false);
+        }}
+        onRemove={(id) => {
+          persistFamily(familyMembers.filter((m) => m.id !== id));
+        }}
+        onClearFamily={() => {
+          persistFamily([]);
+          setAddedFamilyScanKey(null);
+        }}
+      />
+
       {/* Sticky Header */}
       <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/95 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/95">
         <div className="mx-auto flex max-w-2xl items-center justify-between gap-2 px-3 py-2.5 sm:px-4">
-          <div className="flex min-w-0 items-center gap-2.5">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-2xs">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-2xs sm:h-10 sm:w-10">
               <ScanText className="h-5 w-5" />
             </div>
             <div className="min-w-0">
@@ -437,12 +528,26 @@ export default function HomePage() {
                 BD DocScan Pro
               </h1>
               <p className="font-bangla truncate text-[11px] text-slate-500 dark:text-slate-400">
-                NID ও জন্ম নিবন্ধন OCR
+                ফ্যামিলি কার্ড OCR
               </p>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {/* Family Batch Queue Button */}
+            <button
+              type="button"
+              onClick={() => setFamilyOpen(true)}
+              aria-label="পরিবার তালিকা দেখুন"
+              className="font-bangla relative flex h-10 items-center justify-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50/70 px-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+            >
+              <Users className="h-4 w-4" />
+              <span className="hidden sm:inline">পরিবার</span>
+              <span className="font-mono-code rounded-full bg-emerald-600 px-1.5 py-0.2 text-[10px] font-bold text-white">
+                {familyMembers.length}
+              </span>
+            </button>
+
             {/* Quick Scan Header Shortcut (desktop/tablet) */}
             <button
               type="button"
@@ -464,11 +569,8 @@ export default function HomePage() {
               type="button"
               onClick={handleTogglePadZero}
               title="তারিখের ফরম্যাট পরিবর্তন (13/04/2001 বনাম 13/4/2001)"
-              className="font-mono-code flex min-h-[40px] items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="font-mono-code flex min-h-[40px] items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:px-2.5 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
-              <span className="font-bangla hidden text-[11px] font-normal text-slate-500 sm:inline dark:text-slate-400">
-                তারিখ:
-              </span>
               {padZero ? '04' : '4'}
             </button>
 
@@ -477,11 +579,11 @@ export default function HomePage() {
               type="button"
               onClick={() => setHistoryOpen(true)}
               aria-label="হিস্ট্রি দেখুন"
-              className="relative flex h-10 min-w-[40px] items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="relative flex h-10 min-w-[40px] items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <History className="h-4 w-4" />
               {history.length > 0 && (
-                <span className="font-mono-code rounded-full bg-emerald-600 px-1.5 py-0.2 text-[10px] font-bold text-white">
+                <span className="font-mono-code rounded-full bg-slate-700 px-1.5 py-0.2 text-[10px] font-bold text-white dark:bg-slate-600">
                   {history.length}
                 </span>
               )}
@@ -529,7 +631,7 @@ export default function HomePage() {
           />
         )}
 
-        {/* Scanned Image Preview Strip with Resolution, Size, Timing & Deep Scan */}
+        {/* Scanned Image Preview Strip with Resolution, Size, Timing & Optional Crop */}
         {previewInfo && (
           <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-center justify-between gap-3">
@@ -583,7 +685,7 @@ export default function HomePage() {
               )}
             </div>
 
-            {/* Action strip: Crop/Rotate & Deep Re-Scan */}
+            {/* Action strip: Optional Crop Card & Deep Re-Scan */}
             {!scanning && !offlineRunning && lastProcessed && (
               <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800">
                 {lastRawFileUrl && (
@@ -593,16 +695,14 @@ export default function HomePage() {
                     className="font-bangla inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
                     <Crop className="h-3.5 w-3.5" />
-                    ক্রপ ও রোটেট করুন
+                    ক্রপ করুন (Crop Card)
                   </button>
                 )}
 
                 <button
                   type="button"
                   onClick={() => {
-                    if (lastProcessed) {
-                      void runCloudScan(lastProcessed, true);
-                    }
+                    void runCloudScan(lastProcessed, true);
                   }}
                   className="font-bangla inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-xs font-semibold text-sky-800 hover:bg-sky-100 dark:border-sky-800/70 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/60"
                 >
@@ -712,14 +812,21 @@ export default function HomePage() {
         {/* Skeleton Loader */}
         {scanning && <ResultSkeleton />}
 
-        {/* Extracted Result Cards */}
+        {/* Extracted Result Cards (8 fields + Copy Tracker + Age Pill + Add to Family) */}
         {result && !scanning && !offlineRunning && (
           <ResultCard
+            key={activeScanKey}
             data={result}
             onChange={handleResultChange}
             onReset={handleReset}
+            onAddToFamily={handleAddToFamily}
+            isAddedToFamily={addedFamilyScanKey === activeScanKey}
           />
         )}
+
+        <footer className="pb-2 pt-2 text-center font-bangla text-[11px] text-slate-400 dark:text-slate-500">
+          v3.0 • Fast BD OCR
+        </footer>
       </main>
     </div>
   );
