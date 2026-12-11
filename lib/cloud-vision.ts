@@ -14,7 +14,8 @@ export interface CloudVisionResult {
 
 function parseCloudVisionDocumentText(
   fullText: string,
-  padZero = true
+  padZero = true,
+  includeParentEnglish = false
 ): ExtractedPersonData | null {
   if (!fullText.trim()) return null;
 
@@ -112,7 +113,7 @@ function parseCloudVisionDocumentText(
       dob,
       idNumber,
     },
-    padZero
+    { padZero, includeParentEnglish }
   );
 }
 
@@ -121,7 +122,8 @@ function parseCloudVisionDocumentText(
  */
 export async function extractWithGoogleCloudVision(
   base64Image: string,
-  padZero = true
+  padZero = true,
+  includeParentEnglish = false
 ): Promise<CloudVisionResult | null> {
   const visionKey = process.env.GOOGLE_CLOUD_VISION_API_KEY?.trim();
   if (!visionKey) return null;
@@ -151,7 +153,7 @@ export async function extractWithGoogleCloudVision(
     }>;
   };
   const fullText = json.responses?.[0]?.fullTextAnnotation?.text ?? '';
-  const parsed = parseCloudVisionDocumentText(fullText, padZero);
+  const parsed = parseCloudVisionDocumentText(fullText, padZero, includeParentEnglish);
   if (!parsed) return null;
 
   return {

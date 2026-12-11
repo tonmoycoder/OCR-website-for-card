@@ -1,13 +1,15 @@
 import { GoogleGenAI, MediaResolution, ThinkingLevel } from '@google/genai';
 import { z } from 'zod';
 import { extractWithGoogleCloudVision } from './cloud-vision';
-import { BD_DOC_JSON_SCHEMA, BD_DOC_SYSTEM_INSTRUCTION } from './gemini-schema';
+import { buildVisionPrompt, buildVisionSchema } from './gemini-schema';
 import {
   normalizeDob,
   normalizeExtractedData,
   normalizeIdNumber,
   type ExtractedPersonData,
 } from './normalize-bd-doc';
+
+export { buildVisionPrompt, buildVisionSchema };
 
 const RawExtractionSchema = z.object({
   documentType: z
@@ -18,11 +20,11 @@ const RawExtractionSchema = z.object({
   englishName: z.string().default(''),
   isEnglishNameGenerated: z.boolean().default(false),
   fatherNameBangla: z.string().default(''),
-  fatherNameEnglish: z.string().default(''),
-  isFatherEnglishGenerated: z.boolean().default(false),
+  fatherNameEnglish: z.string().optional().default(''),
+  isFatherEnglishGenerated: z.boolean().optional().default(false),
   motherNameBangla: z.string().default(''),
-  motherNameEnglish: z.string().default(''),
-  isMotherEnglishGenerated: z.boolean().default(false),
+  motherNameEnglish: z.string().optional().default(''),
+  isMotherEnglishGenerated: z.boolean().optional().default(false),
   dob: z.string().default(''),
   idNumber: z.string().default(''),
 });
@@ -46,6 +48,7 @@ export interface ScanExtractionResult {
     modelUsed: string;
     keyIndexUsed: number;
     deepScan: boolean;
+    includeParentEnglish: boolean;
   };
 }
 
@@ -255,10 +258,11 @@ async function runGeminiGenerateContent(
   model: string,
   base64Image: string,
   mimeType: string,
-  deepMode: boolean
+  deepMode: boolean,
+  includeParentEnglish: boolean
 ): Promise<RawExtractionResult> {
   const ai = new GoogleGenAI({ apiKey });
-  const timeoutMs = deepMode ? 18000 : 12000;
+  const timeoutMs = deepMode ? 20000 : 14000;
 
   const res = await withTimeout(
     ai.models.generateContent({
@@ -268,15 +272,18 @@ async function runGeminiGenerateContent(
           role: 'user',
           parts: [
             { inlineData: { data: base64Image, mimeType } },
-            { text: BD_DOC_SYSTEM_INSTRUCTION },
+            { text: buildVisionPrompt(includeParentEnglish) },
           ],
         },
       ],
       config: {
         temperature: 0,
-        maxOutputTokens: 768,
+        maxOutputTokens: includeParentEnglish ? 768 : 480,
         responseMimeType: 'application/json',
-        responseSchema: BD_DOC_JSON_SCHEMA as unknown as Record<string, unknown>,
+        responseSchema: buildVisionSchema(includeParentEnglish) as unknown as Record<
+          string,
+          unknown
+        >,
         mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
         thinkingConfig: {
           thinkingLevel: deepMode ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
@@ -301,13 +308,15 @@ async function runGeminiGenerateContent(
 
 async function runOpenRouterFallback(
   base64Image: string,
-  mimeType: string
+  mimeType: string,
+  includeParentEnglish: boolean
 ): Promise<RawExtractionResult | null> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) return null;
 
   const model =
     process.env.OPENROUTER_MODEL?.trim() || 'google/gemma-3-27b-it:free';
+  const promptText = buildVisionPrompt(includeParentEnglish);
   const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -317,15 +326,17 @@ async function runOpenRouterFallback(
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 768,
+      max_tokens: includeParentEnglish ? 768 : 480,
       messages: [
-        { role: 'system', content: BD_DOC_SYSTEM_INSTRUCTION },
+        { role: 'system', content: promptText },
         {
           role: 'user',
           content: [
             {
               type: 'text',
-              text: 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, fatherNameEnglish, isFatherEnglishGenerated, motherNameBangla, motherNameEnglish, isMotherEnglishGenerated, dob, idNumber.',
+              text: includeParentEnglish
+                ? 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, fatherNameEnglish, isFatherEnglishGenerated, motherNameBangla, motherNameEnglish, isMotherEnglishGenerated, dob, idNumber.'
+                : 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, motherNameBangla, dob, idNumber.',
             },
             {
               type: 'image_url',
@@ -409,7 +420,8 @@ async function runOcrSpaceBackup(
 
 async function runOpenAiCompatibleFallback(
   base64Image: string,
-  mimeType: string
+  mimeType: string,
+  includeParentEnglish: boolean
 ): Promise<RawExtractionResult | null> {
   const baseUrl = process.env.FALLBACK_API_BASE_URL?.trim();
   const apiKey = process.env.FALLBACK_API_KEY?.trim();
@@ -426,10 +438,10 @@ async function runOpenAiCompatibleFallback(
     body: JSON.stringify({
       model,
       temperature: 0,
-      max_tokens: 768,
+      max_tokens: includeParentEnglish ? 768 : 480,
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: BD_DOC_SYSTEM_INSTRUCTION },
+        { role: 'system', content: buildVisionPrompt(includeParentEnglish) },
         {
           role: 'user',
           content: [
@@ -460,15 +472,24 @@ async function runOpenAiCompatibleFallback(
 export async function extractBdDocumentWithAi(
   base64Image: string,
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
-  options: { padZero?: boolean; deepScan?: boolean } = {}
+  options: {
+    padZero?: boolean;
+    deepScan?: boolean;
+    includeParentEnglish?: boolean;
+  } = {}
 ): Promise<ScanExtractionResult> {
   const t0 = Date.now();
   const padZero = options.padZero ?? true;
   const deepMode = options.deepScan ?? false;
+  const includeParentEnglish = options.includeParentEnglish ?? false;
 
   // Optional Google Lens engine (Cloud Vision DOCUMENT_TEXT_DETECTION)
   try {
-    const visionResult = await extractWithGoogleCloudVision(base64Image, padZero);
+    const visionResult = await extractWithGoogleCloudVision(
+      base64Image,
+      padZero,
+      includeParentEnglish
+    );
     if (visionResult) {
       return {
         data: visionResult.data,
@@ -477,6 +498,7 @@ export async function extractBdDocumentWithAi(
           modelUsed: 'google-cloud-vision',
           keyIndexUsed: 0,
           deepScan: deepMode,
+          includeParentEnglish,
         },
       };
     }
@@ -518,9 +540,13 @@ export async function extractBdDocumentWithAi(
           model,
           base64Image,
           mimeType,
-          deepMode
+          deepMode,
+          includeParentEnglish
         );
-        const normalized = normalizeExtractedData(raw, padZero);
+        const normalized = normalizeExtractedData(raw, {
+          padZero,
+          includeParentEnglish,
+        });
 
         const isAllCoreEmpty =
           !normalized.banglaName &&
@@ -544,6 +570,7 @@ export async function extractBdDocumentWithAi(
             modelUsed: model,
             keyIndexUsed: keyIndex + 1,
             deepScan: deepMode,
+            includeParentEnglish,
           },
         };
       } catch (err) {
@@ -569,15 +596,23 @@ export async function extractBdDocumentWithAi(
 
   // Fallback chain: OpenRouter -> OCR.space -> Custom OpenAI endpoint
   try {
-    const openRouterBackup = await runOpenRouterFallback(base64Image, mimeType);
+    const openRouterBackup = await runOpenRouterFallback(
+      base64Image,
+      mimeType,
+      includeParentEnglish
+    );
     if (openRouterBackup) {
       return {
-        data: normalizeExtractedData(openRouterBackup, padZero),
+        data: normalizeExtractedData(openRouterBackup, {
+          padZero,
+          includeParentEnglish,
+        }),
         meta: {
           elapsedMs: Date.now() - t0,
           modelUsed: process.env.OPENROUTER_MODEL?.trim() || 'openrouter-free',
           keyIndexUsed: 0,
           deepScan: deepMode,
+          includeParentEnglish,
         },
       };
     }
@@ -589,12 +624,16 @@ export async function extractBdDocumentWithAi(
     const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType);
     if (ocrBackup) {
       return {
-        data: normalizeExtractedData(ocrBackup, padZero),
+        data: normalizeExtractedData(ocrBackup, {
+          padZero,
+          includeParentEnglish,
+        }),
         meta: {
           elapsedMs: Date.now() - t0,
           modelUsed: 'ocr-space-backup',
           keyIndexUsed: 0,
           deepScan: false,
+          includeParentEnglish,
         },
       };
     }
@@ -603,15 +642,23 @@ export async function extractBdDocumentWithAi(
   }
 
   try {
-    const oaiBackup = await runOpenAiCompatibleFallback(base64Image, mimeType);
+    const oaiBackup = await runOpenAiCompatibleFallback(
+      base64Image,
+      mimeType,
+      includeParentEnglish
+    );
     if (oaiBackup) {
       return {
-        data: normalizeExtractedData(oaiBackup, padZero),
+        data: normalizeExtractedData(oaiBackup, {
+          padZero,
+          includeParentEnglish,
+        }),
         meta: {
           elapsedMs: Date.now() - t0,
           modelUsed: process.env.FALLBACK_MODEL?.trim() || 'fallback',
           keyIndexUsed: 0,
           deepScan: false,
+          includeParentEnglish,
         },
       };
     }

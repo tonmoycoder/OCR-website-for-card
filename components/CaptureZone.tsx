@@ -1,12 +1,14 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Camera, ImagePlus, UploadCloud, ClipboardPaste, Shield, Zap } from 'lucide-react';
+import { Camera, ImagePlus, UploadCloud, ClipboardPaste, Shield, Zap, Languages } from 'lucide-react';
 
 interface CaptureZoneProps {
   onImageSelected: (file: File) => void;
   quickScan: boolean;
   onToggleQuickScan: () => void;
+  includeParentEnglish: boolean;
+  onToggleIncludeParentEnglish: () => void;
   disabled?: boolean;
 }
 
@@ -14,6 +16,8 @@ export function CaptureZone({
   onImageSelected,
   quickScan,
   onToggleQuickScan,
+  includeParentEnglish,
+  onToggleIncludeParentEnglish,
   disabled = false,
 }: CaptureZoneProps) {
   const cameraInputRef = useRef<HTMLInputElement>(null);
@@ -159,6 +163,47 @@ export function CaptureZone({
             <span
               className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
                 quickScan ? 'translate-x-6' : 'translate-x-1'
+              }`}
+            />
+          </span>
+        </button>
+
+        {/* Selective Parent English Name Mode Toggle (Low-Token Default: OFF) */}
+        <button
+          type="button"
+          role="switch"
+          aria-checked={includeParentEnglish}
+          aria-label="পিতা-মাতার ইংরেজি নাম লাগবে"
+          onClick={onToggleIncludeParentEnglish}
+          className={`font-bangla mt-2.5 flex min-h-[44px] w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2 text-left text-xs transition ${
+            includeParentEnglish
+              ? 'border-sky-300 bg-sky-50/80 text-sky-950 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200'
+              : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:bg-slate-800/70'
+          }`}
+        >
+          <span className="flex items-center gap-2">
+            <Languages
+              className={`h-4 w-4 shrink-0 ${
+                includeParentEnglish ? 'text-sky-600 dark:text-sky-400' : 'text-slate-400'
+              }`}
+            />
+            <span>
+              <strong className="font-semibold">পিতা-মাতার ইংরেজি নাম লাগবে</strong>
+              <span className="block text-[11px] opacity-80">
+                {includeParentEnglish
+                  ? 'চালু — পিতা ও মাতার ইংরেজি নাম (ALL CAPS) সাজেস্ট করবে'
+                  : 'বন্ধ — দ্রুত স্ক্যান ও কম টোকেন (শুধু বাংলা)'}
+              </span>
+            </span>
+          </span>
+          <span
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition ${
+              includeParentEnglish ? 'bg-sky-600' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 transform rounded-full bg-white transition ${
+                includeParentEnglish ? 'translate-x-6' : 'translate-x-1'
               }`}
             />
           </span>

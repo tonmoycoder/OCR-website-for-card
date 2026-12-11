@@ -33,6 +33,11 @@ export interface LegacyCompatiblePersonData extends Partial<ExtractedPersonData>
   motherName?: string;
 }
 
+export interface NormalizeOptions {
+  padZero?: boolean;
+  includeParentEnglish?: boolean;
+}
+
 const BN_DIGITS: Record<string, string> = {
   '০': '0',
   '১': '1',
@@ -146,24 +151,29 @@ const hasBanglaScript = (text: string) => /[\u0980-\u09FF]/.test(text);
 function resolveBilingualPair(
   rawBangla: string,
   rawEnglish: string,
-  rawGeneratedFlag?: boolean
+  rawGeneratedFlag?: boolean,
+  allowEnglish = true
 ): { bangla: string; english: string; generated: boolean } {
   const cleanedBn = repairBrokenBanglaSpacing(cleanNameField(rawBangla));
-  const cleanedEn = formatEnglishUpper(cleanNameField(rawEnglish));
+  const cleanedEn = allowEnglish ? formatEnglishUpper(cleanNameField(rawEnglish)) : '';
 
   let bangla = cleanedBn;
   let english = cleanedEn;
-  let generated = Boolean(rawGeneratedFlag);
+  let generated = allowEnglish ? Boolean(rawGeneratedFlag) : false;
 
   // If caller passed English inside bangla field by mistake
   if (!english && bangla && !hasBanglaScript(bangla)) {
-    english = formatEnglishUpper(bangla);
-    bangla = '';
-    generated = false;
+    if (allowEnglish) {
+      english = formatEnglishUpper(bangla);
+      bangla = '';
+      generated = false;
+    } else {
+      bangla = '';
+    }
   }
 
-  // Double-layer guarantee: auto-transliterate in ALL CAPS when Bangla exists and English is empty
-  if (!english && bangla) {
+  // Double-layer guarantee: auto-transliterate in ALL CAPS when allowed, Bangla exists, and English is empty
+  if (allowEnglish && !english && bangla) {
     english = formatEnglishUpper(transliterateBanglaNameToEnglish(bangla));
     generated = Boolean(english);
   }
@@ -173,8 +183,18 @@ function resolveBilingualPair(
 
 export function normalizeExtractedData(
   raw: LegacyCompatiblePersonData,
-  padZero = true
+  padZeroOrOptions: boolean | NormalizeOptions = true,
+  extraOptions?: NormalizeOptions
 ): ExtractedPersonData {
+  const padZero =
+    typeof padZeroOrOptions === 'boolean'
+      ? padZeroOrOptions
+      : (padZeroOrOptions.padZero ?? true);
+  const includeParentEnglish =
+    typeof padZeroOrOptions === 'object'
+      ? (padZeroOrOptions.includeParentEnglish ?? true)
+      : (extraOptions?.includeParentEnglish ?? true);
+
   const warnings: string[] = [];
   const documentType: DocumentType = raw.documentType ?? 'UNKNOWN';
   const rawUnion = (raw.unionName ?? '').replace(/\s+/g, ' ').trim();
@@ -209,17 +229,20 @@ export function normalizeExtractedData(
   const person = resolveBilingualPair(
     raw.banglaName ?? '',
     raw.englishName ?? '',
-    raw.isEnglishNameGenerated
+    raw.isEnglishNameGenerated,
+    true
   );
   const father = resolveBilingualPair(
     raw.fatherNameBangla ?? raw.fatherName ?? '',
     raw.fatherNameEnglish ?? '',
-    raw.isFatherEnglishGenerated
+    raw.isFatherEnglishGenerated,
+    includeParentEnglish
   );
   const mother = resolveBilingualPair(
     raw.motherNameBangla ?? raw.motherName ?? '',
     raw.motherNameEnglish ?? '',
-    raw.isMotherEnglishGenerated
+    raw.isMotherEnglishGenerated,
+    includeParentEnglish
   );
 
   return {

@@ -219,7 +219,8 @@ function extractDobFromText(text: string): string {
 export function mergeDualPassOcrResults(
   engText: string,
   benEngText: string,
-  padZero = true
+  padZero = true,
+  includeParentEnglish = true
 ): ExtractedPersonData {
   const engLines = engText
     .split(/\r?\n/)
@@ -344,7 +345,7 @@ export function mergeDualPassOcrResults(
       dob,
       idNumber,
     },
-    padZero
+    { padZero, includeParentEnglish }
   );
 
   result.warnings = [
@@ -357,15 +358,17 @@ export function mergeDualPassOcrResults(
 
 export function parseOfflineOcrText(
   rawText: string,
-  padZero = true
+  padZero = true,
+  includeParentEnglish = true
 ): ExtractedPersonData {
-  return mergeDualPassOcrResults(rawText, rawText, padZero);
+  return mergeDualPassOcrResults(rawText, rawText, padZero, includeParentEnglish);
 }
 
 export async function runOfflineTesseractOcr(
   imageBlob: Blob,
   padZero = true,
-  onProgress?: (pct: number, stage?: string) => void
+  onProgress?: (pct: number, stage?: string) => void,
+  includeParentEnglish = true
 ): Promise<OfflineOcrResult> {
   const t0 = performance.now();
   onProgress?.(5, 'ছবি প্রি-প্রসেস করা হচ্ছে (2x আপস্কেল ও নয়েজ ক্লিন)...');
@@ -424,7 +427,12 @@ export async function runOfflineTesseractOcr(
   }
 
   onProgress?.(100, 'সম্পন্ন');
-  const data = mergeDualPassOcrResults(rawTextEng, rawTextBen, padZero);
+  const data = mergeDualPassOcrResults(
+    rawTextEng,
+    rawTextBen,
+    padZero,
+    includeParentEnglish
+  );
 
   return {
     data,

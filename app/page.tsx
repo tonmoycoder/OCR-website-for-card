@@ -36,6 +36,7 @@ import { runOfflineTesseractOcr } from '@/lib/offline-ocr';
 
 const HISTORY_STORAGE_KEY = 'bd-docscan-history-v1';
 const FAMILY_STORAGE_KEY = 'bd-docscan-family-v1';
+const PARENT_ENGLISH_STORAGE_KEY = 'bd_ocr_include_parent_en';
 const MAX_HISTORY_ITEMS = 15;
 const STORAGE_EVENT = 'bd-docscan-storage-change';
 const EMPTY_HISTORY: ScanHistoryItem[] = [];
@@ -47,6 +48,14 @@ let cachedFamilyRaw: string | null = null;
 let cachedFamilyItems: FamilyMemberItem[] = EMPTY_FAMILY;
 
 const emptySubscribe = () => () => {};
+
+function getParentEnglishSnapshot(): boolean {
+  try {
+    return localStorage.getItem(PARENT_ENGLISH_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
 
 function subscribeStorage(callback: () => void) {
   window.addEventListener('storage', callback);
@@ -102,6 +111,7 @@ interface ScanMeta {
   modelUsed?: string;
   keyIndexUsed?: number;
   deepScan?: boolean;
+  includeParentEnglish?: boolean;
   isOffline?: boolean;
 }
 
@@ -128,6 +138,11 @@ export default function HomePage() {
     subscribeStorage,
     getFamilySnapshot,
     () => EMPTY_FAMILY
+  );
+  const includeParentEnglish = useSyncExternalStore(
+    subscribeStorage,
+    getParentEnglishSnapshot,
+    () => false
   );
 
   const [pinRequired, setPinRequired] = useState(false);
@@ -228,6 +243,7 @@ export default function HomePage() {
         formData.append('padZero', String(padZero));
         formData.append('deepMode', String(deepScan));
         formData.append('deepScan', String(deepScan));
+        formData.append('includeParentEnglish', String(includeParentEnglish));
 
         const res = await fetch('/api/scan', {
           method: 'POST',
@@ -281,6 +297,7 @@ export default function HomePage() {
                   elapsedMs: totalClientMs,
                   modelUsed: payload.modelUsed,
                   deepScan,
+                  includeParentEnglish,
                 },
               }
             : prev
@@ -297,7 +314,7 @@ export default function HomePage() {
         setScanning(false);
       }
     },
-    [history, padZero, persistHistory]
+    [history, includeParentEnglish, padZero, persistHistory]
   );
 
   const handleScanReady = useCallback(
@@ -358,7 +375,8 @@ export default function HomePage() {
         (pct, stage) => {
           setOfflineProgress(pct);
           if (stage) setOfflineStage(stage);
-        }
+        },
+        includeParentEnglish
       );
 
       const scanId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -417,6 +435,16 @@ export default function HomePage() {
     setAddedFamilyScanKey(activeScanKey);
   }
 
+  function handleToggleIncludeParentEnglish() {
+    const next = !includeParentEnglish;
+    try {
+      localStorage.setItem(PARENT_ENGLISH_STORAGE_KEY, next ? 'true' : 'false');
+      window.dispatchEvent(new Event(STORAGE_EVENT));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+
   function handleTogglePadZero() {
     const nextPad = !padZero;
     setPadZero(nextPad);
@@ -469,7 +497,12 @@ export default function HomePage() {
         items={history}
         onClose={() => setHistoryOpen(false)}
         onSelect={(item) => {
-          const migrated = normalizeExtractedData(item.data, padZero);
+          const migrated = normalizeExtractedData(item.data, {
+            padZero,
+            includeParentEnglish: Boolean(
+              item.data.fatherNameEnglish || item.data.motherNameEnglish
+            ),
+          });
           setResult(migrated);
           setActiveScanKey(item.id);
           setActiveHistoryId(item.id);
@@ -499,7 +532,12 @@ export default function HomePage() {
         members={familyMembers}
         onClose={() => setFamilyOpen(false)}
         onSelect={(member) => {
-          const migrated = normalizeExtractedData(member.data, padZero);
+          const migrated = normalizeExtractedData(member.data, {
+            padZero,
+            includeParentEnglish: Boolean(
+              member.data.fatherNameEnglish || member.data.motherNameEnglish
+            ),
+          });
           setResult(migrated);
           setActiveScanKey(member.id);
           setActiveHistoryId(null);
@@ -627,6 +665,8 @@ export default function HomePage() {
             onImageSelected={handleImageSelected}
             quickScan={quickScan}
             onToggleQuickScan={() => setQuickScan((q) => !q)}
+            includeParentEnglish={includeParentEnglish}
+            onToggleIncludeParentEnglish={handleToggleIncludeParentEnglish}
             disabled={scanning || offlineRunning}
           />
         )}
@@ -812,7 +852,7 @@ export default function HomePage() {
         {/* Skeleton Loader */}
         {scanning && <ResultSkeleton />}
 
-        {/* Extracted Result Cards (8 fields + Copy Tracker + Age Pill + Add to Family) */}
+        {/* Extracted Result Cards (6 core or 8 full fields + Copy Tracker + Age Pill + Add to Family) */}
         {result && !scanning && !offlineRunning && (
           <ResultCard
             key={activeScanKey}
@@ -821,11 +861,14 @@ export default function HomePage() {
             onReset={handleReset}
             onAddToFamily={handleAddToFamily}
             isAddedToFamily={addedFamilyScanKey === activeScanKey}
+            showParentEnglishDefault={
+              previewInfo?.meta?.includeParentEnglish ?? includeParentEnglish
+            }
           />
         )}
 
         <footer className="pb-2 pt-2 text-center font-bangla text-[11px] text-slate-400 dark:text-slate-500">
-          v3.0 • Fast BD OCR
+          v3.1 • Smart Dual-Mode BD OCR
         </footer>
       </main>
     </div>

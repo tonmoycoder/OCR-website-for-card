@@ -11,7 +11,12 @@ import {
   normalizeIdNumber,
   toEnglishDigits,
 } from '../normalize-bd-doc';
-import { classifyProviderError, parseGeminiJsonSafe } from '../ai-provider';
+import {
+  buildVisionPrompt,
+  buildVisionSchema,
+  classifyProviderError,
+  parseGeminiJsonSafe,
+} from '../ai-provider';
 import { parseOfflineOcrText } from '../offline-ocr';
 import {
   computeAgeFromDob,
@@ -305,5 +310,67 @@ describe('v3.0 ALL-CAPS enforcement & non-hallucinating BRC validator', () => {
     expect(wrongUnion.idNumber).toBe('20111812823115009');
     expect(wrongUnion.brcSegments?.isBegampurCode).toBe(false);
     expect(wrongUnion.warnings.some((w) => w.includes('1812323'))).toBe(true);
+  });
+});
+
+describe('v3.1 Selective Parent English Dual-Mode (low-token vs full)', () => {
+  it('omits parent English fields in dynamic schema & normalizer when includeParentEnglish is false', () => {
+    const compactSchema = buildVisionSchema(false);
+    expect(compactSchema.required).not.toContain('fatherNameEnglish');
+    expect(compactSchema.required).not.toContain('motherNameEnglish');
+
+    const fullSchema = buildVisionSchema(true);
+    expect(fullSchema.required).toContain('fatherNameEnglish');
+    expect(fullSchema.required).toContain('motherNameEnglish');
+
+    const promptCompact = buildVisionPrompt(false);
+    expect(promptCompact).toContain('Mother ("মাতা") is printed ABOVE Father ("পিতা")');
+    expect(promptCompact).toContain('Do NOT generate English names for Father or Mother');
+
+    const result = normalizeExtractedData(
+      {
+        documentType: 'NID',
+        banglaName: 'মোঃ নাইম ইসলাম',
+        englishName: 'Md Naim Islam',
+        isEnglishNameGenerated: false,
+        fatherNameBangla: 'মোঃ মছেদ',
+        motherNameBangla: 'মোছাঃ নারগিছ খাতুন',
+        dob: '13/04/2001',
+        idNumber: '375 128 1308',
+      },
+      { padZero: true, includeParentEnglish: false }
+    );
+
+    expect(result.banglaName).toBe('মোঃ নাইম ইসলাম');
+    expect(result.englishName).toBe('MD NAIM ISLAM');
+    expect(result.fatherNameBangla).toBe('মোঃ মছেদ');
+    expect(result.motherNameBangla).toBe('মোছাঃ নারগিছ খাতুন');
+    expect(result.fatherNameEnglish).toBe('');
+    expect(result.motherNameEnglish).toBe('');
+    expect(result.isFatherEnglishGenerated).toBe(false);
+    expect(result.isMotherEnglishGenerated).toBe(false);
+    expect(result.dob).toBe('13/04/2001');
+    expect(result.idNumber).toBe('3751281308');
+  });
+
+  it('handles Digital BRC where Mother is printed above Father and populates parent English when enabled', () => {
+    const digitalBrcRaw = `Birth Registration Certificate
+    Birth Registration Number 20081812323113247
+    Date of Birth: 30/08/2008
+    নাম: মোঃ ওয়ালিদ হোসেন
+    Name: Md Oialid Hossen
+    মাতা: মোছাঃ রেহেনা খাতুন
+    Mother: Mst Rehana Khatun
+    পিতা: মোঃ হাবিবুর রহমান
+    Father: Md Habibur Rahman`;
+
+    const parsed = parseOfflineOcrText(digitalBrcRaw, true, true);
+    expect(parsed.documentType).toBe('BIRTH_CERT_DIGITAL');
+    expect(parsed.motherNameBangla).toBe('মোছাঃ রেহেনা খাতুন');
+    expect(parsed.motherNameEnglish).toBe('MST REHANA KHATUN');
+    expect(parsed.fatherNameBangla).toBe('মোঃ হাবিবুর রহমান');
+    expect(parsed.fatherNameEnglish).toBe('MD HABIBUR RAHMAN');
+    expect(parsed.dob).toBe('30/08/2008');
+    expect(parsed.idNumber).toBe('20081812323113247');
   });
 });

@@ -18,6 +18,7 @@ const JsonScanSchema = z.object({
   padZero: z.boolean().optional().default(true),
   deepScan: z.boolean().optional().default(false),
   deepMode: z.boolean().optional().default(false),
+  includeParentEnglish: z.boolean().optional().default(false),
 });
 
 function isAllowedMime(mime: string): mime is AllowedMimeType {
@@ -43,17 +44,22 @@ export async function POST(req: NextRequest) {
     let mimeType: AllowedMimeType = 'image/jpeg';
     let padZero = true;
     let deepScan = false;
+    let includeParentEnglish = false;
 
     if (contentType.includes('multipart/form-data')) {
       const form = await req.formData();
       const uploaded = form.get('image') ?? form.get('file');
       const padRaw = form.get('padZero');
       const deepRaw = form.get('deepMode') ?? form.get('deepScan');
+      const parentEnRaw = form.get('includeParentEnglish');
       if (typeof padRaw === 'string') {
         padZero = padRaw !== 'false';
       }
       if (typeof deepRaw === 'string') {
         deepScan = deepRaw === 'true';
+      }
+      if (typeof parentEnRaw === 'string') {
+        includeParentEnglish = parentEnRaw === 'true';
       }
 
       if (!(uploaded instanceof File)) {
@@ -115,6 +121,7 @@ export async function POST(req: NextRequest) {
       mimeType = parsed.data.mimeType;
       padZero = parsed.data.padZero;
       deepScan = parsed.data.deepMode || parsed.data.deepScan;
+      includeParentEnglish = parsed.data.includeParentEnglish;
 
       const approxBytes = Math.ceil((base64.length * 3) / 4);
       if (approxBytes > MAX_IMAGE_BYTES) {
@@ -133,6 +140,7 @@ export async function POST(req: NextRequest) {
     const result = await extractBdDocumentWithAi(base64, mimeType, {
       padZero,
       deepScan,
+      includeParentEnglish,
     });
 
     return NextResponse.json({

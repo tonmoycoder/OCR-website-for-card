@@ -23,6 +23,7 @@ interface ResultCardProps {
   onReset: () => void;
   onAddToFamily: () => void;
   isAddedToFamily?: boolean;
+  showParentEnglishDefault?: boolean;
 }
 
 type EditableFieldKey =
@@ -71,12 +72,19 @@ export function ResultCard({
   onReset,
   onAddToFamily,
   isAddedToFamily = false,
+  showParentEnglishDefault = false,
 }: ResultCardProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [copiedTracker, setCopiedTracker] = useState<Record<string, boolean>>({});
   const [dismissedWarnings, setDismissedWarnings] = useState(false);
   const [showJson, setShowJson] = useState(false);
   const [copyAllMode, setCopyAllMode] = useState<'tsv' | 'lines'>('tsv');
+  const [revealedParentEnglish, setRevealedParentEnglish] = useState(false);
+
+  const hasParentEnglishData = Boolean(data.fatherNameEnglish || data.motherNameEnglish);
+  const showParentEnglish = Boolean(
+    showParentEnglishDefault || revealedParentEnglish || hasParentEnglishData
+  );
 
   async function copyValue(key: string, text: string) {
     try {
@@ -141,29 +149,75 @@ export function ResultCard({
     });
   }
 
+  function handleRevealParentEnglishZeroApi() {
+    const fatherEn =
+      data.fatherNameEnglish ||
+      (data.fatherNameBangla
+        ? transliterateBanglaNameToEnglish(data.fatherNameBangla).toUpperCase()
+        : '');
+    const motherEn =
+      data.motherNameEnglish ||
+      (data.motherNameBangla
+        ? transliterateBanglaNameToEnglish(data.motherNameBangla).toUpperCase()
+        : '');
+
+    setRevealedParentEnglish(true);
+    onChange({
+      ...data,
+      fatherNameEnglish: fatherEn,
+      isFatherEnglishGenerated: data.fatherNameEnglish
+        ? data.isFatherEnglishGenerated
+        : Boolean(fatherEn),
+      motherNameEnglish: motherEn,
+      isMotherEnglishGenerated: data.motherNameEnglish
+        ? data.isMotherEnglishGenerated
+        : Boolean(motherEn),
+    });
+  }
+
   function handleCopyAll() {
     const payload =
       copyAllMode === 'tsv'
-        ? [
-            data.banglaName,
-            data.englishName,
-            data.fatherNameBangla,
-            data.fatherNameEnglish,
-            data.motherNameBangla,
-            data.motherNameEnglish,
-            data.dob,
-            data.idNumber,
-          ].join('\t')
-        : [
-            `নাম (বাংলা): ${data.banglaName}`,
-            `Name (English): ${data.englishName}`,
-            `পিতার নাম (বাংলা): ${data.fatherNameBangla}`,
-            `Father's Name (English): ${data.fatherNameEnglish}`,
-            `মাতার নাম (বাংলা): ${data.motherNameBangla}`,
-            `Mother's Name (English): ${data.motherNameEnglish}`,
-            `জন্ম তারিখ: ${data.dob}`,
-            `NID / জন্ম নিবন্ধন নম্বর: ${data.idNumber}`,
-          ].join('\n');
+        ? (showParentEnglish
+            ? [
+                data.banglaName,
+                data.englishName,
+                data.fatherNameBangla,
+                data.fatherNameEnglish,
+                data.motherNameBangla,
+                data.motherNameEnglish,
+                data.dob,
+                data.idNumber,
+              ]
+            : [
+                data.banglaName,
+                data.englishName,
+                data.fatherNameBangla,
+                data.motherNameBangla,
+                data.dob,
+                data.idNumber,
+              ]
+          ).join('\t')
+        : (showParentEnglish
+            ? [
+                `নাম (বাংলা): ${data.banglaName}`,
+                `Name (English): ${data.englishName}`,
+                `পিতার নাম (বাংলা): ${data.fatherNameBangla}`,
+                `Father's Name (English): ${data.fatherNameEnglish}`,
+                `মাতার নাম (বাংলা): ${data.motherNameBangla}`,
+                `Mother's Name (English): ${data.motherNameEnglish}`,
+                `জন্ম তারিখ: ${data.dob}`,
+                `NID / জন্ম নিবন্ধন নম্বর: ${data.idNumber}`,
+              ]
+            : [
+                `নাম (বাংলা): ${data.banglaName}`,
+                `Name (English): ${data.englishName}`,
+                `পিতার নাম (বাংলা): ${data.fatherNameBangla}`,
+                `মাতার নাম (বাংলা): ${data.motherNameBangla}`,
+                `জন্ম তারিখ: ${data.dob}`,
+                `NID / জন্ম নিবন্ধন নম্বর: ${data.idNumber}`,
+              ]
+          ).join('\n');
 
     void copyValue('__all__', payload);
   }
@@ -238,37 +292,41 @@ export function ResultCard({
           label: 'পিতার নাম (বাংলা)',
           placeholder: 'পিতার বাংলা নাম',
         },
-        {
-          key: 'fatherNameEnglish',
-          label: "FATHER'S NAME (ENGLISH)",
-          placeholder: 'E.G. MD ANARUL HAQUE',
-          extra: (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {data.isFatherEnglishGenerated && (
-                <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
-                  Auto English
-                </span>
-              )}
-              {data.fatherNameBangla && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    refreshEnglishFromBangla(
-                      data.fatherNameBangla,
-                      'fatherNameEnglish',
-                      'isFatherEnglishGenerated'
-                    )
-                  }
-                  title="পিতার বাংলা নাম থেকে ইংরেজি আপডেট করুন"
-                  className="font-bangla inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  ইংরেজি আপডেট
-                </button>
-              )}
-            </div>
-          ),
-        },
+        ...(showParentEnglish
+          ? [
+              {
+                key: 'fatherNameEnglish' as const,
+                label: "FATHER'S NAME (ENGLISH)",
+                placeholder: 'E.G. MD ANARUL HAQUE',
+                extra: (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {data.isFatherEnglishGenerated && (
+                      <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
+                        Auto English
+                      </span>
+                    )}
+                    {data.fatherNameBangla && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          refreshEnglishFromBangla(
+                            data.fatherNameBangla,
+                            'fatherNameEnglish',
+                            'isFatherEnglishGenerated'
+                          )
+                        }
+                        title="পিতার বাংলা নাম থেকে ইংরেজি আপডেট করুন"
+                        className="font-bangla inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        ইংরেজি আপডেট
+                      </button>
+                    )}
+                  </div>
+                ),
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -279,37 +337,41 @@ export function ResultCard({
           label: 'মাতার নাম (বাংলা)',
           placeholder: 'মাতার বাংলা নাম',
         },
-        {
-          key: 'motherNameEnglish',
-          label: "MOTHER'S NAME (ENGLISH)",
-          placeholder: 'E.G. MST FATEMA KHATUN',
-          extra: (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {data.isMotherEnglishGenerated && (
-                <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
-                  Auto English
-                </span>
-              )}
-              {data.motherNameBangla && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    refreshEnglishFromBangla(
-                      data.motherNameBangla,
-                      'motherNameEnglish',
-                      'isMotherEnglishGenerated'
-                    )
-                  }
-                  title="মাতার বাংলা নাম থেকে ইংরেজি আপডেট করুন"
-                  className="font-bangla inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50"
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  ইংরেজি আপডেট
-                </button>
-              )}
-            </div>
-          ),
-        },
+        ...(showParentEnglish
+          ? [
+              {
+                key: 'motherNameEnglish' as const,
+                label: "MOTHER'S NAME (ENGLISH)",
+                placeholder: 'E.G. MST FATEMA KHATUN',
+                extra: (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {data.isMotherEnglishGenerated && (
+                      <span className="font-bangla inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300">
+                        Auto English
+                      </span>
+                    )}
+                    {data.motherNameBangla && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          refreshEnglishFromBangla(
+                            data.motherNameBangla,
+                            'motherNameEnglish',
+                            'isMotherEnglishGenerated'
+                          )
+                        }
+                        title="মাতার বাংলা নাম থেকে ইংরেজি আপডেট করুন"
+                        className="font-bangla inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/50"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        ইংরেজি আপডেট
+                      </button>
+                    )}
+                  </div>
+                ),
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -376,6 +438,7 @@ export function ResultCard({
   ];
 
   const copiedCount = Object.values(copiedTracker).filter(Boolean).length;
+  const totalFieldCount = showParentEnglish ? 8 : 6;
 
   return (
     <div className="space-y-3.5 pb-32">
@@ -390,7 +453,7 @@ export function ResultCard({
           {copiedCount > 0 && (
             <span className="font-bangla inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
               <CheckCircle2 className="h-3.5 w-3.5" />
-              {copiedCount}/8 কপি করা হয়েছে
+              {copiedCount}/{totalFieldCount} কপি করা হয়েছে
             </span>
           )}
         </div>
@@ -510,6 +573,17 @@ export function ResultCard({
                 );
               })}
             </div>
+            {group.groupTitle === 'মাতার তথ্য' &&
+              !showParentEnglish &&
+              (data.fatherNameBangla || data.motherNameBangla) && (
+                <button
+                  type="button"
+                  onClick={handleRevealParentEnglishZeroApi}
+                  className="font-bangla inline-flex min-h-[36px] items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50/80 px-3.5 py-1 text-xs font-semibold text-sky-800 transition hover:bg-sky-100 dark:border-sky-800/70 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/60"
+                >
+                  + পিতা-মাতার ইংরেজি নাম দেখান (API ছাড়া)
+                </button>
+              )}
           </div>
         ))}
       </div>
