@@ -1,16 +1,19 @@
-# BD DocScan Pro
+# BD DocScan Pro (v4.0 • Family Batch BD OCR)
 
-Mobile-first Next.js App Router PWA for scanning Bangladeshi National ID (NID) cards and Birth Registration Certificates (Digital Bilingual & Old Boxed Bangla-only), with smart normalization, inline editing, and one-tap separate copy buttons.
+Mobile-first Next.js App Router PWA for batch scanning Bangladeshi National ID (NID) cards and Birth Registration Certificates (Digital Bilingual & Old Boxed Bangla-only) for entire families, with zero-hallucination Gemini Vision extraction, boxed BRC precision, inline editing, and one-click family Excel TSV export.
 
 ## Features
 - **Supports 4 Bangladeshi Document Categories:**
   - Smart NID Card (10-digit spaced IDs, English DOB)
   - Old Laminated / Online NID (13 or 17 digits)
   - Digital Bilingual Birth Registration Certificate (17-digit ID, `DD/MM/YYYY` DOB)
-  - Old Boxed Bangla-Only Birth Registration Certificate (boxed Bangla digits & dates + AI-suggested English transliteration badge)
-- **Built-in Crop & 90° Rotate (`react-easy-crop`)** + client-side HTML5 Canvas compression (`<= 1600px`, JPEG `< 350KB`).
-- **Inline Editable Cards + Separate One-Tap Copy Buttons** for every field + sticky **Copy All** (`Excel` TSV or `Line` format).
-- **Zero Server Database:** Images are processed in memory and never stored on the server. Last 15 scans are saved only in browser `localStorage`.
+  - Old Boxed Bangla-Only Birth Registration Certificate (box-by-box `boxedDigitsSpaced` reconciliation + 17-digit 3-part segment validation + optional 1-tap Begampur `1812323` manual assist)
+- **Multi-Card Family Batch Queue (`concurrency = 2`):**
+  - Multi-file gallery picker, continuous camera capture (`ক্যামেরা: পরবর্তী সদস্য`), drag-and-drop, and `Ctrl+V` clipboard paste.
+  - Staging Strip with per-card `পিতা-মাতার ইংরেজি` toggle (default OFF), staging crop/rotate (`react-easy-crop`), and EXIF-aware JPEG compression (`<= 1600px`, `0.92` quality).
+- **Serial Stacked Member Result Blocks (`সদস্য #১`, `সদস্য #২`, ...):**
+  - Thumbnail zoom modal, Deep Re-Scan, Crop & Re-Scan, inline-editable fields (`ALL CAPS` English enforcement), zero-API local parent transliteration (`+ পিতা-মাতার ইংরেজি দেখান`), copy tracker, and sticky **পুরো পরিবার কপি TSV** export.
+- **Zero Server Database:** Images are processed in memory and never stored on the server. Batch state and the last 15 scans are stored locally in browser `localStorage`.
 - **Optional 4-Digit PIN Gate:** Set `APP_ACCESS_PIN` in `.env.local` or Vercel Environment Variables to protect your API quota.
 
 ## Local Development

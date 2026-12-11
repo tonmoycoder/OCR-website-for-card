@@ -23,6 +23,7 @@ export interface ExtractedPersonData {
   motherNameEnglish: string;
   isMotherEnglishGenerated: boolean;
   dob: string;
+  boxedDigitsSpaced?: string;
   idNumber: string;
   brcSegments?: BrcSegmentCheck;
   warnings: string[];
@@ -36,6 +37,7 @@ export interface LegacyCompatiblePersonData extends Partial<ExtractedPersonData>
 export interface NormalizeOptions {
   padZero?: boolean;
   includeParentEnglish?: boolean;
+  skipBoxedReconcile?: boolean;
 }
 
 const BN_DIGITS: Record<string, string> = {
@@ -118,6 +120,73 @@ export function normalizeIdNumber(raw: string): string {
   return toEnglishDigits(raw).replace(/[^0-9]/g, '');
 }
 
+const VALID_ID_LENGTHS: Record<DocumentType, readonly number[]> = {
+  NID: [10, 13, 17],
+  BIRTH_CERT_DIGITAL: [17, 13],
+  BIRTH_CERT_OLD: [17, 13],
+  UNKNOWN: [17, 13, 10],
+};
+
+export const UNCLEAR_BOXED_ID_WARNING =
+  'আইডি নম্বরের কিছু ঘর অস্পষ্ট ছিল—কার্ড দেখে নম্বরটি মিলিয়ে নিন।';
+
+export function reconcileBoxedIdNumber(
+  rawIdNumber: string,
+  rawBoxedDigitsSpaced: string | undefined,
+  documentType: DocumentType
+): { idNumber: string; warnings: string[] } {
+  const warnings: string[] = [];
+  const idDigits = normalizeIdNumber(rawIdNumber);
+  const rawBoxed = PLACEHOLDER_RE.test((rawBoxedDigitsSpaced ?? '').trim())
+    ? ''
+    : (rawBoxedDigitsSpaced ?? '');
+
+  if (!rawBoxed.trim()) {
+    return { idNumber: idDigits, warnings };
+  }
+
+  const boxedChars = toEnglishDigits(rawBoxed).replace(/[^0-9?]/g, '');
+  if (!boxedChars) {
+    return { idNumber: idDigits, warnings };
+  }
+
+  const hasUnclearBox = boxedChars.includes('?');
+  const boxedDigitsOnly = boxedChars.replace(/\?/g, '');
+  const validLengths = VALID_ID_LENGTHS[documentType] ?? VALID_ID_LENGTHS.UNKNOWN;
+  const idValid = validLengths.includes(idDigits.length);
+  const boxedValid = !hasUnclearBox && validLengths.includes(boxedDigitsOnly.length);
+
+  // Rule 1: Never invent digits for '?'; always warn when any box is marked '?'
+  if (hasUnclearBox) {
+    warnings.push(UNCLEAR_BOXED_ID_WARNING);
+    return {
+      idNumber: idValid ? idDigits : boxedDigitsOnly || idDigits,
+      warnings,
+    };
+  }
+
+  // Rule 2: Boxed transcription has a valid length while idNumber does not -> recover from boxed
+  if (boxedValid && !idValid) {
+    return { idNumber: boxedDigitsOnly, warnings };
+  }
+
+  // Rule 3: idNumber has a valid length while boxed does not -> keep idNumber
+  if (idValid && !boxedValid) {
+    return { idNumber: idDigits, warnings };
+  }
+
+  // Rule 4: Both have valid lengths and disagree -> prefer box-by-box visual grounding & warn
+  if (boxedValid && idValid && boxedDigitsOnly !== idDigits) {
+    warnings.push(
+      'বক্স-ভিত্তিক নম্বর ও পূর্ণ নম্বরে সামান্য অমিল পাওয়া গেছে—কার্ড দেখে নম্বরটি মিলিয়ে নিন।'
+    );
+    return { idNumber: boxedDigitsOnly, warnings };
+  }
+
+  // Rule 5: Otherwise keep idDigits (or boxedDigitsOnly if idDigits is empty)
+  return { idNumber: idDigits || boxedDigitsOnly, warnings };
+}
+
 export function normalizeDob(raw: string, padZero = true): string {
   const cleaned = toEnglishDigits(raw)
     .replace(/[,|]/g, ' ')
@@ -194,6 +263,10 @@ export function normalizeExtractedData(
     typeof padZeroOrOptions === 'object'
       ? (padZeroOrOptions.includeParentEnglish ?? true)
       : (extraOptions?.includeParentEnglish ?? true);
+  const skipBoxedReconcile =
+    typeof padZeroOrOptions === 'object'
+      ? (padZeroOrOptions.skipBoxedReconcile ?? false)
+      : (extraOptions?.skipBoxedReconcile ?? false);
 
   const warnings: string[] = [];
   const documentType: DocumentType = raw.documentType ?? 'UNKNOWN';
@@ -203,9 +276,19 @@ export function normalizeExtractedData(
     PLACEHOLDER_RE.test((raw.dob ?? '').trim()) ? '' : (raw.dob ?? ''),
     padZero
   );
-  const idNumber = normalizeIdNumber(
-    PLACEHOLDER_RE.test((raw.idNumber ?? '').trim()) ? '' : (raw.idNumber ?? '')
-  );
+
+  const rawId = PLACEHOLDER_RE.test((raw.idNumber ?? '').trim()) ? '' : (raw.idNumber ?? '');
+  const rawBoxedTrimmed = (raw.boxedDigitsSpaced ?? '').trim();
+  const cleanedBoxed = PLACEHOLDER_RE.test(rawBoxedTrimmed)
+    ? ''
+    : toEnglishDigits(rawBoxedTrimmed).replace(/\s+/g, ' ').trim();
+
+  let idNumber = normalizeIdNumber(rawId);
+  if (!skipBoxedReconcile && cleanedBoxed) {
+    const reconciled = reconcileBoxedIdNumber(rawId, cleanedBoxed, documentType);
+    idNumber = reconciled.idNumber;
+    warnings.push(...reconciled.warnings);
+  }
 
   if (documentType === 'NID' && ![10, 13, 17].includes(idNumber.length)) {
     warnings.push(
@@ -258,6 +341,7 @@ export function normalizeExtractedData(
     motherNameEnglish: mother.english,
     isMotherEnglishGenerated: mother.generated,
     dob,
+    ...(cleanedBoxed ? { boxedDigitsSpaced: cleanedBoxed } : {}),
     idNumber,
     ...(brcSegments ? { brcSegments } : {}),
     warnings,

@@ -1,61 +1,65 @@
 'use client';
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { useTheme } from 'next-themes';
 import {
-  AlertCircle,
-  ChevronDown,
-  ChevronUp,
-  Crop,
+  Check,
+  Copy,
   History,
-  Loader2,
+  ImagePlus,
   Moon,
-  RefreshCw,
   RotateCcw,
-  ScanSearch,
   ScanText,
   Sun,
   Users,
-  WifiOff,
-  Zap,
 } from 'lucide-react';
 import { CaptureZone } from '@/components/CaptureZone';
-import { CropModal } from '@/components/CropModal';
+import { CropModal, type CropModalResultMeta } from '@/components/CropModal';
 import { FamilyDrawer, type FamilyMemberItem } from '@/components/FamilyDrawer';
 import { HistoryDrawer, type ScanHistoryItem } from '@/components/HistoryDrawer';
+import { MemberResultBlock } from '@/components/MemberResultBlock';
 import { PinGate } from '@/components/PinGate';
-import { ResultCard } from '@/components/ResultCard';
-import { ResultSkeleton } from '@/components/ResultSkeleton';
-import { processImageForScan, type ProcessedImageResult } from '@/lib/compress-image';
+import { StagingStrip } from '@/components/StagingStrip';
+import {
+  appendHistoryItem,
+  clearBatchStorage,
+  createThumbnailDataUrl,
+  formatBatchTsv,
+  HISTORY_STORAGE_KEY,
+  loadBatchCards,
+  MAX_HISTORY_ITEMS,
+  runWithConcurrency,
+  saveBatchCards,
+  STORAGE_EVENT,
+  toBanglaDigits,
+  writeHistoryItems,
+  type BatchCardItem,
+  type ScanMeta,
+} from '@/lib/batch-queue';
+import { validateBirthRegNumber } from '@/lib/bd-brc-validator';
+import {
+  processImageForScan,
+  type ProcessedImageResult,
+} from '@/lib/compress-image';
 import {
   normalizeDob,
   normalizeExtractedData,
   type ExtractedPersonData,
 } from '@/lib/normalize-bd-doc';
-import { runOfflineTesseractOcr } from '@/lib/offline-ocr';
 
-const HISTORY_STORAGE_KEY = 'bd-docscan-history-v1';
-const FAMILY_STORAGE_KEY = 'bd-docscan-family-v1';
-const PARENT_ENGLISH_STORAGE_KEY = 'bd_ocr_include_parent_en';
-const MAX_HISTORY_ITEMS = 15;
-const STORAGE_EVENT = 'bd-docscan-storage-change';
 const EMPTY_HISTORY: ScanHistoryItem[] = [];
-const EMPTY_FAMILY: FamilyMemberItem[] = [];
 
 let cachedHistoryRaw: string | null = null;
 let cachedHistoryItems: ScanHistoryItem[] = EMPTY_HISTORY;
-let cachedFamilyRaw: string | null = null;
-let cachedFamilyItems: FamilyMemberItem[] = EMPTY_FAMILY;
 
 const emptySubscribe = () => () => {};
-
-function getParentEnglishSnapshot(): boolean {
-  try {
-    return localStorage.getItem(PARENT_ENGLISH_STORAGE_KEY) === 'true';
-  } catch {
-    return false;
-  }
-}
 
 function subscribeStorage(callback: () => void) {
   window.addEventListener('storage', callback);
@@ -87,39 +91,29 @@ function getHistorySnapshot(): ScanHistoryItem[] {
   }
 }
 
-function getFamilySnapshot(): FamilyMemberItem[] {
-  try {
-    const raw = localStorage.getItem(FAMILY_STORAGE_KEY);
-    if (raw === cachedFamilyRaw) {
-      return cachedFamilyItems;
-    }
-    cachedFamilyRaw = raw;
-    if (!raw) {
-      cachedFamilyItems = EMPTY_FAMILY;
-      return cachedFamilyItems;
-    }
-    const parsed = JSON.parse(raw) as FamilyMemberItem[];
-    cachedFamilyItems = Array.isArray(parsed) ? parsed : EMPTY_FAMILY;
-    return cachedFamilyItems;
-  } catch {
-    return EMPTY_FAMILY;
+function revokeCardBlobUrls(card: BatchCardItem) {
+  if (card.rawFileUrl?.startsWith('blob:')) {
+    URL.revokeObjectURL(card.rawFileUrl);
+  }
+  if (
+    card.previewUrl?.startsWith('blob:') &&
+    card.previewUrl !== card.rawFileUrl
+  ) {
+    URL.revokeObjectURL(card.previewUrl);
+  }
+  if (
+    card.processedResult?.previewUrl?.startsWith('blob:') &&
+    card.processedResult.previewUrl !== card.previewUrl
+  ) {
+    URL.revokeObjectURL(card.processedResult.previewUrl);
   }
 }
 
-interface ScanMeta {
-  elapsedMs: number;
-  modelUsed?: string;
-  keyIndexUsed?: number;
-  deepScan?: boolean;
-  includeParentEnglish?: boolean;
-  isOffline?: boolean;
-}
-
-interface ScanErrorState {
-  code: string;
-  status?: number;
-  message: string;
-  debug: string;
+interface CropModalTarget {
+  cardId: string;
+  mode: 'staging' | 'rescan';
+  imageSrc: string;
+  initialRotation: number;
 }
 
 export default function HomePage() {
@@ -134,48 +128,27 @@ export default function HomePage() {
     getHistorySnapshot,
     () => EMPTY_HISTORY
   );
-  const familyMembers = useSyncExternalStore(
-    subscribeStorage,
-    getFamilySnapshot,
-    () => EMPTY_FAMILY
-  );
-  const includeParentEnglish = useSyncExternalStore(
-    subscribeStorage,
-    getParentEnglishSnapshot,
-    () => false
-  );
 
   const [pinRequired, setPinRequired] = useState(false);
   const [pinUnlocked, setPinUnlocked] = useState(true);
-
   const [padZero, setPadZero] = useState(true);
-  // Zero extra step by default: scan starts immediately on selection, with 1-tap Crop in preview bar
-  const [quickScan, setQuickScan] = useState(true);
-  const [pendingCropUrl, setPendingCropUrl] = useState<string | null>(null);
-  const [previewInfo, setPreviewInfo] = useState<{
-    previewUrl: string;
-    sizeKb: number;
-    width: number;
-    height: number;
-    meta?: ScanMeta;
-  } | null>(null);
 
-  const [lastRawFileUrl, setLastRawFileUrl] = useState<string | null>(null);
-  const [lastProcessed, setLastProcessed] = useState<ProcessedImageResult | null>(null);
-
-  const [scanning, setScanning] = useState(false);
-  const [offlineRunning, setOfflineRunning] = useState(false);
-  const [offlineProgress, setOfflineProgress] = useState(0);
-  const [offlineStage, setOfflineStage] = useState('');
-  const [error, setError] = useState<ScanErrorState | null>(null);
-  const [showDebug, setShowDebug] = useState(false);
-  const [result, setResult] = useState<ExtractedPersonData | null>(null);
-  const [activeScanKey, setActiveScanKey] = useState<string>('initial');
-  const [activeHistoryId, setActiveHistoryId] = useState<string | null>(null);
-  const [addedFamilyScanKey, setAddedFamilyScanKey] = useState<string | null>(null);
-
+  const [cards, setCards] = useState<BatchCardItem[]>([]);
+  const [batchCopied, setBatchCopied] = useState(false);
+  const [cropTarget, setCropTarget] = useState<CropModalTarget | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [familyOpen, setFamilyOpen] = useState(false);
+
+  const cardsRef = useRef<BatchCardItem[]>([]);
+  const hydratedRef = useRef(false);
+  const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const batchGenerationRef = useRef<number>(0);
+  const nextOrderIndexRef = useRef<number>(0);
+  const bottomFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    cardsRef.current = cards;
+  }, [cards]);
 
   useEffect(() => {
     fetch('/api/auth')
@@ -191,64 +164,157 @@ export default function HomePage() {
       });
   }, []);
 
-  const persistHistory = useCallback((items: ScanHistoryItem[]) => {
-    try {
-      const serialized = JSON.stringify(items);
-      cachedHistoryRaw = serialized;
-      cachedHistoryItems = items;
-      localStorage.setItem(HISTORY_STORAGE_KEY, serialized);
-      window.dispatchEvent(new Event(STORAGE_EVENT));
-    } catch {
-      // Ignore storage quota issues
+  // Rehydrate persisted batch cards strictly on client mount (prevents SSR hydration mismatch)
+  useEffect(() => {
+    const restored = loadBatchCards(true);
+    if (restored.length > 0) {
+      const maxOrder = restored.reduce(
+        (acc, c) => Math.max(acc, c.orderIndex),
+        -1
+      );
+      nextOrderIndexRef.current = maxOrder + 1;
+      setCards(restored);
     }
+    hydratedRef.current = true;
   }, []);
 
-  const persistFamily = useCallback((items: FamilyMemberItem[]) => {
-    try {
-      const serialized = JSON.stringify(items);
-      cachedFamilyRaw = serialized;
-      cachedFamilyItems = items;
-      localStorage.setItem(FAMILY_STORAGE_KEY, serialized);
-      window.dispatchEvent(new Event(STORAGE_EVENT));
-    } catch {
-      // Ignore storage quota issues
-    }
+  // Persist 'done' | 'error' cards to localStorage whenever cards change after hydration
+  useEffect(() => {
+    if (!hydratedRef.current) return;
+    saveBatchCards(cards);
+  }, [cards]);
+
+  // Cleanup blob URLs and abort pending requests on unmount
+  useEffect(() => {
+    const controllers = abortControllersRef.current;
+    return () => {
+      controllers.forEach((ctrl) => ctrl.abort());
+      controllers.clear();
+      cardsRef.current.forEach(revokeCardBlobUrls);
+    };
   }, []);
 
-  const runCloudScan = useCallback(
-    async (processed: ProcessedImageResult, deepScan = false) => {
-      setLastProcessed(processed);
+  const executeScanForCard = useCallback(
+    async (
+      cardSnapshot: BatchCardItem,
+      generation: number,
+      options?: {
+        deepScan?: boolean;
+        processedOverride?: ProcessedImageResult;
+      }
+    ) => {
+      const isActiveCard = () =>
+        batchGenerationRef.current === generation &&
+        cardsRef.current.some((c) => c.id === cardSnapshot.id);
 
-      setPreviewInfo((prev) => {
-        if (prev?.previewUrl && prev.previewUrl !== processed.previewUrl) {
-          URL.revokeObjectURL(prev.previewUrl);
-        }
-        return {
-          previewUrl: processed.previewUrl,
-          sizeKb: Math.max(1, Math.round(processed.sizeBytes / 1024)),
-          width: processed.width,
-          height: processed.height,
-        };
-      });
-      setScanning(true);
-      setError(null);
-      setShowDebug(false);
-      setResult(null);
+      if (!isActiveCard()) return;
 
+      const deepScan = options?.deepScan ?? false;
       const tClient0 = performance.now();
 
       try {
+        let processed =
+          options?.processedOverride ?? cardSnapshot.processedResult;
+
+        if (!processed) {
+          if (!cardSnapshot.rawFileUrl) {
+            setCards((prev) =>
+              prev.map((c) =>
+                c.id === cardSnapshot.id
+                  ? {
+                      ...c,
+                      status: 'error',
+                      error: {
+                        code: 'CLIENT_IMAGE_ERROR',
+                        message:
+                          'ছবিটি মেমোরিতে নেই। অনুগ্রহ করে ছবিটি আবার নির্বাচন করুন।',
+                        debug: 'Missing rawFileUrl and processedResult',
+                      },
+                    }
+                  : c
+              )
+            );
+            return;
+          }
+
+          setCards((prev) =>
+            prev.map((c) =>
+              c.id === cardSnapshot.id ? { ...c, status: 'compressing' } : c
+            )
+          );
+
+          processed = await processImageForScan(
+            cardSnapshot.rawFileUrl,
+            cardSnapshot.rotation ?? 0,
+            cardSnapshot.cropArea ?? null
+          );
+        }
+
+        if (!isActiveCard()) {
+          if (
+            !options?.processedOverride &&
+            processed.previewUrl.startsWith('blob:')
+          ) {
+            URL.revokeObjectURL(processed.previewUrl);
+          }
+          return;
+        }
+
+        const thumbDataUrl =
+          cardSnapshot.thumbnailDataUrl ||
+          (await createThumbnailDataUrl(processed.blob));
+
+        if (!isActiveCard()) return;
+
+        const sizeKb = Math.max(1, Math.round(processed.sizeBytes / 1024));
+
+        setCards((prev) =>
+          prev.map((c) => {
+            if (c.id !== cardSnapshot.id) return c;
+            if (
+              c.previewUrl?.startsWith('blob:') &&
+              c.previewUrl !== c.rawFileUrl &&
+              c.previewUrl !== processed.previewUrl
+            ) {
+              URL.revokeObjectURL(c.previewUrl);
+            }
+            return {
+              ...c,
+              status: 'scanning',
+              processedResult: processed,
+              previewUrl: processed.previewUrl,
+              thumbnailDataUrl: thumbDataUrl || c.thumbnailDataUrl,
+              sizeKb,
+              width: processed.width,
+              height: processed.height,
+              error: undefined,
+            };
+          })
+        );
+
+        const prevController = abortControllersRef.current.get(cardSnapshot.id);
+        prevController?.abort();
+
+        const controller = new AbortController();
+        abortControllersRef.current.set(cardSnapshot.id, controller);
+
         const formData = new FormData();
         formData.append('image', processed.blob, 'document.jpg');
         formData.append('padZero', String(padZero));
         formData.append('deepMode', String(deepScan));
         formData.append('deepScan', String(deepScan));
-        formData.append('includeParentEnglish', String(includeParentEnglish));
+        formData.append(
+          'includeParentEnglish',
+          String(cardSnapshot.includeParentEnglish)
+        );
 
         const res = await fetch('/api/scan', {
           method: 'POST',
           body: formData,
+          signal: controller.signal,
         });
+
+        if (!isActiveCard()) return;
 
         const payload = (await res.json()) as {
           ok?: boolean;
@@ -260,221 +326,421 @@ export default function HomePage() {
           debug?: string;
         };
 
+        if (!isActiveCard()) return;
+
         if (res.status === 401 && payload.code === 'UNAUTHORIZED') {
           setPinRequired(true);
           setPinUnlocked(false);
-          setScanning(false);
+          setCards((prev) =>
+            prev.map((c) =>
+              c.id === cardSnapshot.id ? { ...c, status: 'queued' } : c
+            )
+          );
           return;
         }
 
         if (!res.ok || payload.ok === false || !payload.data) {
-          setError({
-            code: payload.code || `HTTP_${res.status}`,
-            status: res.status,
-            message: payload.error || 'ডকুমেন্টটি স্ক্যান করা যায়নি।',
-            debug: payload.debug || `HTTP ${res.status}`,
-          });
+          setCards((prev) =>
+            prev.map((c) =>
+              c.id === cardSnapshot.id
+                ? {
+                    ...c,
+                    status: 'error',
+                    error: {
+                      code: payload.code || `HTTP_${res.status}`,
+                      status: res.status,
+                      message:
+                        payload.error || 'ডকুমেন্টটি স্ক্যান করা যায়নি।',
+                      debug: payload.debug || `HTTP ${res.status}`,
+                    },
+                  }
+                : c
+            )
+          );
           return;
         }
 
         const totalClientMs = Math.round(performance.now() - tClient0);
-        const scanId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const newItem: ScanHistoryItem = {
-          id: scanId,
-          scannedAt: new Date().toISOString(),
-          data: payload.data,
+        const finalData = payload.data;
+        const finalMeta: ScanMeta = payload.meta ?? {
+          elapsedMs: totalClientMs,
+          modelUsed: payload.modelUsed,
+          deepScan,
+          includeParentEnglish: cardSnapshot.includeParentEnglish,
         };
 
-        setResult(payload.data);
-        setActiveScanKey(scanId);
-        setActiveHistoryId(scanId);
-        setAddedFamilyScanKey(null);
-        setPreviewInfo((prev) =>
-          prev
-            ? {
-                ...prev,
-                meta: payload.meta ?? {
-                  elapsedMs: totalClientMs,
-                  modelUsed: payload.modelUsed,
-                  deepScan,
-                  includeParentEnglish,
-                },
-              }
-            : prev
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === cardSnapshot.id
+              ? {
+                  ...c,
+                  status: 'done',
+                  data: finalData,
+                  meta: finalMeta,
+                  error: undefined,
+                }
+              : c
+          )
         );
-        persistHistory([newItem, ...history].slice(0, MAX_HISTORY_ITEMS));
-      } catch (err) {
-        setError({
-          code: 'NETWORK_ERROR',
-          message:
-            'সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন অথবা অফলাইন স্ক্যান ব্যবহার করুন।',
-          debug: err instanceof Error ? err.message : 'Fetch failed',
+
+        appendHistoryItem({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          scannedAt: new Date().toISOString(),
+          data: finalData,
         });
-      } finally {
-        setScanning(false);
-      }
-    },
-    [history, includeParentEnglish, padZero, persistHistory]
-  );
-
-  const handleScanReady = useCallback(
-    async (processed: ProcessedImageResult) => {
-      setPendingCropUrl(null);
-      await runCloudScan(processed, false);
-    },
-    [runCloudScan]
-  );
-
-  const handleImageSelected = useCallback(
-    async (file: File) => {
-      setError(null);
-      setShowDebug(false);
-      const objectUrl = URL.createObjectURL(file);
-      setLastRawFileUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return objectUrl;
-      });
-
-      if (quickScan) {
-        try {
-          setScanning(true);
-          const processed = await processImageForScan(objectUrl, 0, null);
-          await runCloudScan(processed, false);
-        } catch (err) {
-          setScanning(false);
-          setError({
-            code: 'CLIENT_IMAGE_ERROR',
-            message: err instanceof Error ? err.message : 'ছবি প্রসেস করা যায়নি।',
-            debug: err instanceof Error ? err.message : 'Canvas processing error',
-          });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
         }
-        return;
-      }
+        if (!isActiveCard()) return;
 
-      setPendingCropUrl(objectUrl);
+        setCards((prev) =>
+          prev.map((c) =>
+            c.id === cardSnapshot.id
+              ? {
+                  ...c,
+                  status: 'error',
+                  error: {
+                    code: 'NETWORK_ERROR',
+                    message:
+                      'সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
+                    debug:
+                      err instanceof Error ? err.message : 'Fetch failed',
+                  },
+                }
+              : c
+          )
+        );
+      } finally {
+        abortControllersRef.current.delete(cardSnapshot.id);
+      }
     },
-    [quickScan, runCloudScan]
+    [padZero]
   );
 
-  const handleCancelCrop = useCallback(() => {
-    setPendingCropUrl(null);
+  const handleAddFiles = useCallback((files: File[]) => {
+    const validFiles = files.filter((f) => f.type.startsWith('image/'));
+    if (validFiles.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    const newItems: BatchCardItem[] = validFiles.map((file) => {
+      const rawFileUrl = URL.createObjectURL(file);
+      const orderIndex = nextOrderIndexRef.current;
+      nextOrderIndexRef.current += 1;
+
+      return {
+        id: `card-${Date.now()}-${orderIndex}-${Math.random().toString(36).slice(2, 6)}`,
+        orderIndex,
+        fileName: file.name || `card-${orderIndex + 1}.jpg`,
+        rawFileUrl,
+        previewUrl: rawFileUrl,
+        rotation: 0,
+        cropArea: null,
+        includeParentEnglish: false,
+        status: 'queued',
+        createdAt: nowIso,
+      };
+    });
+
+    setCards((prev) => [...prev, ...newItems]);
   }, []);
 
-  async function handleOfflineScan() {
-    if (!lastProcessed) return;
+  const handleToggleParentEnglish = useCallback((cardId: string) => {
+    setCards((prev) =>
+      prev.map((c) =>
+        c.id === cardId && c.status === 'queued'
+          ? { ...c, includeParentEnglish: !c.includeParentEnglish }
+          : c
+      )
+    );
+  }, []);
 
-    setOfflineRunning(true);
-    setOfflineProgress(0);
-    setOfflineStage('প্রস্তুত হচ্ছে...');
-    setError(null);
+  const handleOpenStagingCrop = useCallback((cardId: string) => {
+    const card = cardsRef.current.find((c) => c.id === cardId);
+    if (!card || !card.rawFileUrl) return;
+    setCropTarget({
+      cardId: card.id,
+      mode: 'staging',
+      imageSrc: card.rawFileUrl,
+      initialRotation: card.rotation ?? 0,
+    });
+  }, []);
 
-    try {
-      const offline = await runOfflineTesseractOcr(
-        lastProcessed.blob,
-        padZero,
-        (pct, stage) => {
-          setOfflineProgress(pct);
-          if (stage) setOfflineStage(stage);
-        },
-        includeParentEnglish
+  const handleOpenRescanCrop = useCallback((cardId: string) => {
+    const card = cardsRef.current.find((c) => c.id === cardId);
+    if (!card || !card.rawFileUrl) return;
+    setCropTarget({
+      cardId: card.id,
+      mode: 'rescan',
+      imageSrc: card.rawFileUrl,
+      initialRotation: card.rotation ?? 0,
+    });
+  }, []);
+
+  const handleCropReady = useCallback(
+    async (
+      processed: ProcessedImageResult,
+      meta?: CropModalResultMeta
+    ) => {
+      if (!cropTarget) return;
+      const target = cropTarget;
+      setCropTarget(null);
+
+      const thumbDataUrl = await createThumbnailDataUrl(processed.blob);
+      const sizeKb = Math.max(1, Math.round(processed.sizeBytes / 1024));
+
+      setCards((prev) =>
+        prev.map((c) => {
+          if (c.id !== target.cardId) return c;
+          if (
+            c.previewUrl?.startsWith('blob:') &&
+            c.previewUrl !== c.rawFileUrl &&
+            c.previewUrl !== processed.previewUrl
+          ) {
+            URL.revokeObjectURL(c.previewUrl);
+          }
+          return {
+            ...c,
+            processedResult: processed,
+            previewUrl: processed.previewUrl,
+            thumbnailDataUrl: thumbDataUrl || c.thumbnailDataUrl,
+            sizeKb,
+            width: processed.width,
+            height: processed.height,
+            rotation: meta?.rotation ?? c.rotation ?? 0,
+            cropArea: meta?.cropArea ?? null,
+          };
+        })
       );
 
-      const scanId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      const newItem: ScanHistoryItem = {
-        id: scanId,
-        scannedAt: new Date().toISOString(),
-        data: offline.data,
-      };
-
-      setResult(offline.data);
-      setActiveScanKey(scanId);
-      setActiveHistoryId(scanId);
-      setAddedFamilyScanKey(null);
-      setPreviewInfo((prev) =>
-        prev
-          ? {
-              ...prev,
-              meta: {
-                elapsedMs: offline.elapsedMs,
-                modelUsed: offline.usedBanglaPass ? 'Offline ben+eng' : 'Offline eng',
-                isOffline: true,
-              },
+      if (target.mode === 'rescan') {
+        const latest = cardsRef.current.find((c) => c.id === target.cardId);
+        if (latest) {
+          const updatedSnapshot: BatchCardItem = {
+            ...latest,
+            processedResult: processed,
+            previewUrl: processed.previewUrl,
+            thumbnailDataUrl: thumbDataUrl || latest.thumbnailDataUrl,
+            sizeKb,
+            width: processed.width,
+            height: processed.height,
+            rotation: meta?.rotation ?? latest.rotation ?? 0,
+            cropArea: meta?.cropArea ?? null,
+          };
+          void executeScanForCard(
+            updatedSnapshot,
+            batchGenerationRef.current,
+            {
+              deepScan: false,
+              processedOverride: processed,
             }
-          : prev
-      );
-      persistHistory([newItem, ...history].slice(0, MAX_HISTORY_ITEMS));
-    } catch (err) {
-      setError({
-        code: 'OFFLINE_OCR_FAILED',
-        message: 'অফলাইন স্ক্যান চালু করা যায়নি। ছবিটি আবার দিয়ে চেষ্টা করুন।',
-        debug: err instanceof Error ? err.message : 'Tesseract worker failed',
+          );
+        }
+      }
+    },
+    [cropTarget, executeScanForCard]
+  );
+
+  const handleStartBatchScan = useCallback(async () => {
+    const generation = batchGenerationRef.current;
+    const queuedCards = [...cardsRef.current]
+      .filter((c) => c.status === 'queued')
+      .sort((a, b) => a.orderIndex - b.orderIndex);
+
+    if (queuedCards.length === 0) return;
+
+    await runWithConcurrency(queuedCards, 2, async (card) => {
+      if (batchGenerationRef.current !== generation) return;
+      const latest = cardsRef.current.find((c) => c.id === card.id);
+      if (!latest || latest.status !== 'queued') return;
+      await executeScanForCard(latest, generation, { deepScan: false });
+    });
+  }, [executeScanForCard]);
+
+  const handleDeepRescan = useCallback(
+    (cardId: string) => {
+      const card = cardsRef.current.find((c) => c.id === cardId);
+      if (!card) return;
+      void executeScanForCard(card, batchGenerationRef.current, {
+        deepScan: true,
       });
-    } finally {
-      setOfflineRunning(false);
-    }
-  }
+    },
+    [executeScanForCard]
+  );
 
-  function handleResultChange(updated: ExtractedPersonData) {
-    setResult(updated);
-    if (activeHistoryId) {
-      const nextHistory = history.map((item) =>
-        item.id === activeHistoryId ? { ...item, data: updated } : item
+  const handleRetryScan = useCallback(
+    (cardId: string) => {
+      const card = cardsRef.current.find((c) => c.id === cardId);
+      if (!card) return;
+      void executeScanForCard(card, batchGenerationRef.current, {
+        deepScan: false,
+      });
+    },
+    [executeScanForCard]
+  );
+
+  const handleDeleteCard = useCallback((cardId: string) => {
+    const ctrl = abortControllersRef.current.get(cardId);
+    if (ctrl) {
+      ctrl.abort();
+      abortControllersRef.current.delete(cardId);
+    }
+
+    setCards((prev) => {
+      const target = prev.find((c) => c.id === cardId);
+      if (target) {
+        revokeCardBlobUrls(target);
+      }
+      return prev.filter((c) => c.id !== cardId);
+    });
+  }, []);
+
+  const handleChangeCardData = useCallback(
+    (cardId: string, updated: ExtractedPersonData) => {
+      setCards((prev) =>
+        prev.map((c) => (c.id === cardId ? { ...c, data: updated } : c))
       );
-      persistHistory(nextHistory);
-    }
-  }
+    },
+    []
+  );
 
-  function handleAddToFamily() {
-    if (!result) return;
-    const member: FamilyMemberItem = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      addedAt: new Date().toISOString(),
-      data: result,
-    };
-    persistFamily([...familyMembers, member]);
-    setAddedFamilyScanKey(activeScanKey);
-  }
+  const handleResetBatch = useCallback(() => {
+    batchGenerationRef.current += 1;
+    abortControllersRef.current.forEach((ctrl) => ctrl.abort());
+    abortControllersRef.current.clear();
+    cardsRef.current.forEach(revokeCardBlobUrls);
+    nextOrderIndexRef.current = 0;
+    setCropTarget(null);
+    setBatchCopied(false);
+    setCards([]);
+    clearBatchStorage();
+  }, []);
 
-  function handleToggleIncludeParentEnglish() {
-    const next = !includeParentEnglish;
-    try {
-      localStorage.setItem(PARENT_ENGLISH_STORAGE_KEY, next ? 'true' : 'false');
-      window.dispatchEvent(new Event(STORAGE_EVENT));
-    } catch {
-      // Ignore storage quota issues
-    }
-  }
-
-  function handleTogglePadZero() {
+  const handleTogglePadZero = useCallback(() => {
     const nextPad = !padZero;
     setPadZero(nextPad);
-    if (result && result.dob) {
-      const reformatted = normalizeDob(result.dob, nextPad);
-      handleResultChange({ ...result, dob: reformatted });
-    }
-  }
+    setCards((prev) =>
+      prev.map((card) => {
+        if (card.status !== 'done' || !card.data || !card.data.dob) {
+          return card;
+        }
+        const reformattedDob = normalizeDob(card.data.dob, nextPad);
+        const isBirthCert =
+          card.data.documentType === 'BIRTH_CERT_DIGITAL' ||
+          card.data.documentType === 'BIRTH_CERT_OLD';
+        const nextBrcSegments = isBirthCert
+          ? validateBirthRegNumber(
+              card.data.idNumber,
+              reformattedDob,
+              card.data.documentType,
+              card.data.unionName ?? ''
+            )
+          : card.data.brcSegments;
+        return {
+          ...card,
+          data: {
+            ...card.data,
+            dob: reformattedDob,
+            ...(nextBrcSegments ? { brcSegments: nextBrcSegments } : {}),
+          },
+        };
+      })
+    );
+  }, [padZero]);
 
-  function handleReset() {
-    setResult(null);
-    setError(null);
-    setShowDebug(false);
-    setPreviewInfo((prev) => {
-      if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
-      return null;
+  const handleCopyBatchTsv = useCallback(async () => {
+    const tsv = formatBatchTsv(cardsRef.current);
+    if (!tsv) return;
+    try {
+      await navigator.clipboard.writeText(tsv);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = tsv;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      navigator.vibrate?.(40);
+    }
+    setBatchCopied(true);
+    window.setTimeout(() => setBatchCopied(false), 2000);
+  }, []);
+
+  const handleRestoreHistoryItem = useCallback(
+    (item: ScanHistoryItem) => {
+      const includeParentEnglish = Boolean(
+        item.data.fatherNameEnglish || item.data.motherNameEnglish
+      );
+      const migrated = normalizeExtractedData(item.data, {
+        padZero,
+        includeParentEnglish,
+        skipBoxedReconcile: true,
+      });
+
+      const orderIndex = nextOrderIndexRef.current;
+      nextOrderIndexRef.current += 1;
+
+      const restoredCard: BatchCardItem = {
+        id: `history-${Date.now()}-${orderIndex}`,
+        orderIndex,
+        fileName: 'হিস্ট্রি থেকে পুনরুদ্ধার',
+        includeParentEnglish,
+        status: 'done',
+        data: migrated,
+        createdAt: item.scannedAt,
+      };
+
+      setCards((prev) => [...prev, restoredCard]);
+    },
+    [padZero]
+  );
+
+  const orderedCards = useMemo(
+    () => [...cards].sort((a, b) => a.orderIndex - b.orderIndex),
+    [cards]
+  );
+
+  const serialMap = useMemo(() => {
+    const map = new Map<string, number>();
+    orderedCards.forEach((card, idx) => {
+      map.set(card.id, idx + 1);
     });
-    setLastRawFileUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-    setLastProcessed(null);
-    setActiveHistoryId(null);
-    setAddedFamilyScanKey(null);
-    setScanning(false);
-    setOfflineRunning(false);
-  }
+    return map;
+  }, [orderedCards]);
+
+  const resultCards = useMemo(
+    () =>
+      orderedCards.filter(
+        (c) => c.status === 'done' || c.status === 'error'
+      ),
+    [orderedCards]
+  );
+
+  const doneCards = useMemo(
+    () =>
+      orderedCards.filter(
+        (c): c is BatchCardItem & { data: ExtractedPersonData } =>
+          c.status === 'done' && Boolean(c.data)
+      ),
+    [orderedCards]
+  );
+
+  const familyMembers: FamilyMemberItem[] = useMemo(
+    () =>
+      doneCards.map((c) => ({
+        id: c.id,
+        addedAt: c.createdAt,
+        data: c.data,
+      })),
+    [doneCards]
+  );
 
   return (
-    <div className="min-h-dvh flex flex-col bg-slate-50 dark:bg-slate-950">
+    <div className="flex min-h-dvh flex-col bg-slate-50 dark:bg-slate-950">
       {pinRequired && !pinUnlocked && (
         <PinGate
           onUnlocked={() => {
@@ -484,11 +750,13 @@ export default function HomePage() {
         />
       )}
 
-      {pendingCropUrl && (
+      {cropTarget && (
         <CropModal
-          imageSrc={pendingCropUrl}
-          onCancel={handleCancelCrop}
-          onScanReady={handleScanReady}
+          imageSrc={cropTarget.imageSrc}
+          mode={cropTarget.mode}
+          initialRotation={cropTarget.initialRotation}
+          onCancel={() => setCropTarget(null)}
+          onScanReady={handleCropReady}
         />
       )}
 
@@ -496,34 +764,12 @@ export default function HomePage() {
         open={historyOpen}
         items={history}
         onClose={() => setHistoryOpen(false)}
-        onSelect={(item) => {
-          const migrated = normalizeExtractedData(item.data, {
-            padZero,
-            includeParentEnglish: Boolean(
-              item.data.fatherNameEnglish || item.data.motherNameEnglish
-            ),
-          });
-          setResult(migrated);
-          setActiveScanKey(item.id);
-          setActiveHistoryId(item.id);
-          setAddedFamilyScanKey(null);
-          setError(null);
-          setShowDebug(false);
-          setPreviewInfo((prev) => {
-            if (prev?.previewUrl) URL.revokeObjectURL(prev.previewUrl);
-            return null;
-          });
-        }}
+        onSelect={handleRestoreHistoryItem}
         onDelete={(id) => {
-          const filtered = history.filter((i) => i.id !== id);
-          persistHistory(filtered);
-          if (activeHistoryId === id) {
-            setActiveHistoryId(null);
-          }
+          writeHistoryItems(history.filter((i) => i.id !== id));
         }}
         onClearAll={() => {
-          persistHistory([]);
-          setActiveHistoryId(null);
+          writeHistoryItems([]);
         }}
       />
 
@@ -532,26 +778,11 @@ export default function HomePage() {
         members={familyMembers}
         onClose={() => setFamilyOpen(false)}
         onSelect={(member) => {
-          const migrated = normalizeExtractedData(member.data, {
-            padZero,
-            includeParentEnglish: Boolean(
-              member.data.fatherNameEnglish || member.data.motherNameEnglish
-            ),
-          });
-          setResult(migrated);
-          setActiveScanKey(member.id);
-          setActiveHistoryId(null);
-          setAddedFamilyScanKey(member.id);
-          setError(null);
-          setShowDebug(false);
+          const el = document.getElementById(`member-${member.id}`);
+          el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }}
-        onRemove={(id) => {
-          persistFamily(familyMembers.filter((m) => m.id !== id));
-        }}
-        onClearFamily={() => {
-          persistFamily([]);
-          setAddedFamilyScanKey(null);
-        }}
+        onRemove={handleDeleteCard}
+        onClearFamily={handleResetBatch}
       />
 
       {/* Sticky Header */}
@@ -559,55 +790,40 @@ export default function HomePage() {
         <div className="mx-auto flex max-w-2xl items-center justify-between gap-2 px-3 py-2.5 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-2xs sm:h-10 sm:w-10">
-              <ScanText className="h-5 w-5" />
+              <ScanText className="h-5 w-5" aria-hidden="true" />
             </div>
             <div className="min-w-0">
               <h1 className="truncate text-sm font-bold tracking-tight text-slate-900 sm:text-base dark:text-slate-100">
                 BD DocScan Pro
               </h1>
               <p className="font-bangla truncate text-[11px] text-slate-500 dark:text-slate-400">
-                ফ্যামিলি কার্ড OCR
+                ফ্যামিলি ব্যাচ OCR
               </p>
             </div>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* Family Batch Queue Button */}
+            {/* Family Batch List Button */}
             <button
               type="button"
               onClick={() => setFamilyOpen(true)}
               aria-label="পরিবার তালিকা দেখুন"
-              className="font-bangla relative flex h-10 items-center justify-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50/70 px-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
+              className="font-bangla relative flex min-h-[44px] items-center justify-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50/70 px-2.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950/60"
             >
-              <Users className="h-4 w-4" />
+              <Users className="h-4 w-4" aria-hidden="true" />
               <span className="hidden sm:inline">পরিবার</span>
               <span className="font-mono-code rounded-full bg-emerald-600 px-1.5 py-0.2 text-[10px] font-bold text-white">
-                {familyMembers.length}
+                {doneCards.length}
               </span>
-            </button>
-
-            {/* Quick Scan Header Shortcut (desktop/tablet) */}
-            <button
-              type="button"
-              onClick={() => setQuickScan((q) => !q)}
-              title="Quick Scan (স্কিপ ক্রপ) চালু/বন্ধ করুন"
-              aria-pressed={quickScan}
-              className={`hidden sm:flex min-h-[40px] items-center gap-1 rounded-xl border px-2.5 text-xs font-semibold transition ${
-                quickScan
-                  ? 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'
-                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
-              }`}
-            >
-              <Zap className="h-3.5 w-3.5" />
-              <span>Quick</span>
             </button>
 
             {/* Date Format Toggle (04 vs 4) */}
             <button
               type="button"
               onClick={handleTogglePadZero}
+              aria-label="তারিখের ফরম্যাট পরিবর্তন"
               title="তারিখের ফরম্যাট পরিবর্তন (13/04/2001 বনাম 13/4/2001)"
-              className="font-mono-code flex min-h-[40px] items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:px-2.5 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="font-mono-code flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-slate-200 bg-slate-50 px-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 sm:px-2.5 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               {padZero ? '04' : '4'}
             </button>
@@ -617,9 +833,9 @@ export default function HomePage() {
               type="button"
               onClick={() => setHistoryOpen(true)}
               aria-label="হিস্ট্রি দেখুন"
-              className="relative flex h-10 min-w-[40px] items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="relative flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
-              <History className="h-4 w-4" />
+              <History className="h-4 w-4" aria-hidden="true" />
               {history.length > 0 && (
                 <span className="font-mono-code rounded-full bg-slate-700 px-1.5 py-0.2 text-[10px] font-bold text-white dark:bg-slate-600">
                   {history.length}
@@ -634,24 +850,25 @@ export default function HomePage() {
                 setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
               }
               aria-label="থিম পরিবর্তন করুন"
-              className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               {mounted && resolvedTheme === 'dark' ? (
-                <Sun className="h-4 w-4" />
+                <Sun className="h-4 w-4" aria-hidden="true" />
               ) : (
-                <Moon className="h-4 w-4" />
+                <Moon className="h-4 w-4" aria-hidden="true" />
               )}
             </button>
 
             {/* Quick Reset */}
-            {(result || error || scanning || offlineRunning) && (
+            {cards.length > 0 && (
               <button
                 type="button"
-                onClick={handleReset}
-                aria-label="রিসেট করুন"
-                className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                onClick={handleResetBatch}
+                aria-label="নতুন পরিবার শুরু করুন"
+                title="নতুন পরিবার শুরু করুন"
+                className="flex h-11 w-11 items-center justify-center rounded-xl border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
               >
-                <RotateCcw className="h-4 w-4" />
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
               </button>
             )}
           </div>
@@ -659,218 +876,123 @@ export default function HomePage() {
       </header>
 
       {/* Main Content */}
-      <main className="mx-auto w-full max-w-2xl flex-1 space-y-4 px-3 py-4 sm:px-4 sm:py-6">
-        {!result && !scanning && !offlineRunning && (
-          <CaptureZone
-            onImageSelected={handleImageSelected}
-            quickScan={quickScan}
-            onToggleQuickScan={() => setQuickScan((q) => !q)}
-            includeParentEnglish={includeParentEnglish}
-            onToggleIncludeParentEnglish={handleToggleIncludeParentEnglish}
-            disabled={scanning || offlineRunning}
-          />
-        )}
+      <main
+        className={`mx-auto w-full max-w-2xl flex-1 space-y-4 px-3 py-4 sm:px-4 sm:py-6 ${
+          cards.length > 0 ? 'pb-28 sm:pb-24' : ''
+        }`}
+      >
+        <CaptureZone
+          onFilesSelected={handleAddFiles}
+          hasCards={cards.length > 0}
+        />
 
-        {/* Scanned Image Preview Strip with Resolution, Size, Timing & Optional Crop */}
-        {previewInfo && (
-          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-3">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={previewInfo.previewUrl}
-                  alt="স্ক্যান করা ডকুমেন্ট প্রিভিউ"
-                  className="h-12 w-16 shrink-0 rounded-lg border border-slate-200 object-cover dark:border-slate-700"
-                />
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <p className="font-bangla truncate text-xs font-semibold text-slate-800 dark:text-slate-200">
-                      {scanning
-                        ? 'AI দিয়ে ডকুমেন্ট পড়া হচ্ছে...'
-                        : offlineRunning
-                          ? `অফলাইন OCR চলছে (${offlineProgress}%)...`
-                          : error
-                            ? 'স্ক্যান ব্যর্থ হয়েছে'
-                            : 'স্ক্যান সম্পন্ন'}
-                    </p>
-                    {previewInfo.meta && (
-                      <span
-                        className={`font-mono-code inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                          previewInfo.meta.isOffline
-                            ? 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-                            : previewInfo.meta.deepScan
-                              ? 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300'
-                              : 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                        }`}
-                      >
-                        {(previewInfo.meta.elapsedMs / 1000).toFixed(1)}s •{' '}
-                        {previewInfo.meta.modelUsed || 'gemini'}
-                      </span>
-                    )}
-                  </div>
-                  <p className="font-mono-code text-[11px] text-slate-500 dark:text-slate-400">
-                    {previewInfo.sizeKb} KB JPEG • {previewInfo.width}×{previewInfo.height}
-                  </p>
-                </div>
-              </div>
+        <StagingStrip
+          cards={orderedCards}
+          onToggleParentEnglish={handleToggleParentEnglish}
+          onCropCard={handleOpenStagingCrop}
+          onRemoveCard={handleDeleteCard}
+          onStartBatchScan={handleStartBatchScan}
+        />
 
-              {!scanning && !offlineRunning && (
-                <button
-                  type="button"
-                  onClick={handleReset}
-                  className="font-bangla min-h-[40px] shrink-0 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                >
-                  অন্য ছবি নিন
-                </button>
-              )}
-            </div>
-
-            {/* Action strip: Optional Crop Card & Deep Re-Scan */}
-            {!scanning && !offlineRunning && lastProcessed && (
-              <div className="flex flex-wrap items-center gap-2 border-t border-slate-100 pt-2.5 dark:border-slate-800">
-                {lastRawFileUrl && (
-                  <button
-                    type="button"
-                    onClick={() => setPendingCropUrl(lastRawFileUrl)}
-                    className="font-bangla inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                  >
-                    <Crop className="h-3.5 w-3.5" />
-                    ক্রপ করুন (Crop Card)
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    void runCloudScan(lastProcessed, true);
-                  }}
-                  className="font-bangla inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 text-xs font-semibold text-sky-800 hover:bg-sky-100 dark:border-sky-800/70 dark:bg-sky-950/40 dark:text-sky-300 dark:hover:bg-sky-950/60"
-                >
-                  <ScanSearch className="h-3.5 w-3.5" />
-                  গভীর স্ক্যান (Deep Re-Scan)
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Transparent Error Card with Collapsible Debug Info & Offline Fallback */}
-        {error && !scanning && !offlineRunning && (
-          <div
-            role="alert"
-            className="space-y-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-rose-950 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-100"
+        {resultCards.length > 0 && (
+          <section
+            aria-label="স্ক্যানকৃত পরিবারের সদস্যবৃন্দ"
+            className="space-y-4"
           >
-            <div className="flex items-start gap-2.5">
-              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600 dark:text-rose-400" />
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono-code rounded bg-rose-200/80 px-1.5 py-0.5 text-[11px] font-bold text-rose-900 dark:bg-rose-900/70 dark:text-rose-200">
-                    {error.code}
-                  </span>
-                  {error.status && (
-                    <span className="font-mono-code text-[11px] text-rose-700 dark:text-rose-300">
-                      HTTP {error.status}
-                    </span>
-                  )}
-                </div>
-                <p className="font-bangla text-sm font-semibold leading-relaxed">
-                  {error.message}
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap gap-2">
-              {lastProcessed && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    void runCloudScan(lastProcessed, false);
-                  }}
-                  className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white hover:bg-rose-700"
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  আবার চেষ্টা করুন
-                </button>
-              )}
-
-              {lastProcessed && (
-                <button
-                  type="button"
-                  onClick={handleOfflineScan}
-                  className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
-                >
-                  <WifiOff className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                  অফলাইন স্ক্যান (বাংলা + ইংরেজি — ফ্রি)
-                </button>
-              )}
-            </div>
-
-            <div className="border-t border-rose-200/80 pt-2 dark:border-rose-900/60">
-              <button
-                type="button"
-                onClick={() => setShowDebug((s) => !s)}
-                className="font-bangla inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-rose-800 hover:underline dark:text-rose-300"
-              >
-                টেকনিক্যাল ডিবাগ তথ্য
-                {showDebug ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                )}
-              </button>
-
-              {showDebug && (
-                <pre className="font-mono-code mt-2 whitespace-pre-wrap break-all rounded-lg border border-rose-200 bg-white/80 p-2.5 text-[11px] text-rose-950 dark:border-rose-900/60 dark:bg-slate-950/70 dark:text-rose-200">
-                  {`code: ${error.code}\nstatus: ${error.status ?? 'n/a'}\ndetail: ${error.debug}`}
-                </pre>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Offline OCR Progress Card */}
-        {offlineRunning && (
-          <div className="flex items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
-            <Loader2 className="h-5 w-5 animate-spin shrink-0 text-amber-600 dark:text-amber-400" />
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <p className="font-bangla text-sm font-semibold">
-                {offlineStage || `ব্রাউজারে অফলাইন OCR চলছে (${offlineProgress}%)...`}
-              </p>
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-amber-200 dark:bg-amber-900/60">
-                <div
-                  className="h-full rounded-full bg-amber-600 transition-all duration-200 dark:bg-amber-400"
-                  style={{ width: `${Math.min(100, Math.max(5, offlineProgress))}%` }}
-                />
-              </div>
-              <p className="font-bangla text-xs opacity-80">
-                প্রথমবার বাংলা + ইংরেজি অফলাইন মডেল লোড হতে কয়েক সেকেন্ড লাগতে পারে ({offlineProgress}%)
-              </p>
-            </div>
-          </div>
-        )}
-
-        {/* Skeleton Loader */}
-        {scanning && <ResultSkeleton />}
-
-        {/* Extracted Result Cards (6 core or 8 full fields + Copy Tracker + Age Pill + Add to Family) */}
-        {result && !scanning && !offlineRunning && (
-          <ResultCard
-            key={activeScanKey}
-            data={result}
-            onChange={handleResultChange}
-            onReset={handleReset}
-            onAddToFamily={handleAddToFamily}
-            isAddedToFamily={addedFamilyScanKey === activeScanKey}
-            showParentEnglishDefault={
-              previewInfo?.meta?.includeParentEnglish ?? includeParentEnglish
-            }
-          />
+            {resultCards.map((card) => (
+              <MemberResultBlock
+                key={card.id}
+                card={card}
+                serialNumber={serialMap.get(card.id) ?? 1}
+                padZero={padZero}
+                onChangeData={handleChangeCardData}
+                onCropAndRescan={handleOpenRescanCrop}
+                onDeepRescan={handleDeepRescan}
+                onRetryScan={handleRetryScan}
+                onDelete={handleDeleteCard}
+              />
+            ))}
+          </section>
         )}
 
         <footer className="pb-2 pt-2 text-center font-bangla text-[11px] text-slate-400 dark:text-slate-500">
-          v3.1 • Smart Dual-Mode BD OCR
+          v4.0 • Family Batch BD OCR
         </footer>
       </main>
+
+      {/* Sticky Bottom Bar */}
+      {cards.length > 0 && (
+        <div
+          data-testid="sticky-bottom-bar"
+          className="fixed inset-x-0 bottom-0 z-30 border-t border-slate-200 bg-white/95 px-3 py-2.5 backdrop-blur-md dark:border-slate-800 dark:bg-slate-950/95"
+        >
+          <input
+            ref={bottomFileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            className="hidden"
+            aria-label="আরও ছবি যোগ করুন"
+            onChange={(e) => {
+              const files = Array.from(e.target.files ?? []).filter((f) =>
+                f.type.startsWith('image/')
+              );
+              if (files.length > 0) {
+                handleAddFiles(files);
+              }
+              e.target.value = '';
+            }}
+          />
+
+          <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => bottomFileInputRef.current?.click()}
+              className="font-bangla flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 sm:flex-none sm:px-3.5 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+            >
+              <ImagePlus className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span className="truncate">+ আরেকটি ছবি যোগ করুন</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyBatchTsv}
+              disabled={doneCards.length === 0}
+              className={`font-bangla flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-white transition-colors disabled:opacity-40 sm:text-sm ${
+                batchCopied
+                  ? 'bg-emerald-700'
+                  : 'bg-emerald-600 hover:bg-emerald-700'
+              }`}
+            >
+              {batchCopied ? (
+                <>
+                  <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">✓ পুরো পরিবার কপি হয়েছে</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">
+                    পুরো পরিবার কপি TSV
+                    {doneCards.length > 0
+                      ? ` (${toBanglaDigits(doneCards.length)})`
+                      : ''}
+                  </span>
+                </>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleResetBatch}
+              className="font-bangla flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 text-xs font-semibold text-rose-700 transition-colors hover:bg-rose-100 sm:w-auto dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/60"
+            >
+              <RotateCcw className="h-4 w-4 shrink-0" aria-hidden="true" />
+              নতুন পরিবার শুরু করুন
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

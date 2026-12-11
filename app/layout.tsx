@@ -14,9 +14,9 @@ import { ThemeProvider } from '@/components/ThemeProvider';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'BD DocScan Pro — NID ও জন্ম নিবন্ধন স্ক্যানার',
+  title: 'BD DocScan Pro — Family Batch BD OCR',
   description:
-    'বাংলাদেশি NID এবং জন্ম নিবন্ধন সনদ থেকে দ্রুত ও নির্ভুলভাবে তথ্য স্ক্যান, এডিট ও কপি করার মোবাইল-ফার্স্ট অ্যাপ।',
+    'বাংলাদেশি পরিবারের NID এবং জন্ম নিবন্ধন সনদ ব্যাচ আকারে দ্রুত ও নির্ভুলভাবে স্ক্যান, এডিট ও Excel TSV কপি করার মোবাইল-ফার্স্ট অ্যাপ।',
   manifest: '/manifest.json',
   appleWebApp: {
     capable: true,

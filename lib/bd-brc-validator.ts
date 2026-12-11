@@ -1,10 +1,13 @@
 export interface BrcSegmentCheck {
   isSeventeenDigit: boolean;
-  yearPart: string; // First 4 digits (Birth Year, e.g., 2011)
+  yearPart: string; // First 4 digits (Birth Year)
   geoCodePart: string; // Next 7 digits (Union/Geo Code, e.g., Begampur: 1812323)
   serialPart: string; // Last 6 digits (Unique serial)
-  yearMatchesDob: boolean | null;
-  isBegampurCode: boolean;
+  expectedYear: string; // 4-digit birth year extracted from DD/MM/YYYY dob, else ""
+  yearOk: boolean | null; // true if matches expectedYear, false if mismatch, null if unknown
+  yearMatchesDob: boolean | null; // Backwards-compatible alias of yearOk
+  isBegampurCode: boolean; // geoCodePart === '1812323'
+  needsCheck: boolean; // true iff !isSeventeenDigit || yearOk === false || (mentionsBegampur && !isBegampurCode) || warnings.length > 0
   warnings: string[];
 }
 
@@ -42,11 +45,16 @@ export function validateBirthRegNumber(
       yearPart: '',
       geoCodePart: '',
       serialPart: '',
+      expectedYear: dobYear,
+      yearOk: null,
       yearMatchesDob: null,
       isBegampurCode: false,
+      needsCheck: false,
       warnings,
     };
   }
+
+  const mentionsBegampur = /বেগমপুর|begampur|begunbari/i.test(unionHintText);
 
   if (digits.length !== 17 && digits.length !== 13) {
     warnings.push(
@@ -55,13 +63,23 @@ export function validateBirthRegNumber(
   }
 
   if (digits.length !== 17) {
+    const yearPart = digits.slice(0, 4);
+    const geoCodePart = digits.slice(4, 11);
+    const serialPart = digits.slice(11);
+    const yearOk = dobYear ? digits.startsWith(dobYear) : null;
+    const isBegampurCode = geoCodePart === BEGAMPUR_GEO_CODE;
+    const needsCheck = true;
+
     return {
       isSeventeenDigit: false,
-      yearPart: digits.slice(0, 4),
-      geoCodePart: digits.slice(4, 11),
-      serialPart: digits.slice(11),
-      yearMatchesDob: dobYear ? digits.startsWith(dobYear) : null,
-      isBegampurCode: digits.slice(4, 11) === BEGAMPUR_GEO_CODE,
+      yearPart,
+      geoCodePart,
+      serialPart,
+      expectedYear: dobYear,
+      yearOk,
+      yearMatchesDob: yearOk,
+      isBegampurCode,
+      needsCheck,
       warnings,
     };
   }
@@ -70,7 +88,7 @@ export function validateBirthRegNumber(
   const geoCodePart = digits.slice(4, 11);
   const serialPart = digits.slice(11, 17);
 
-  const yearMatchesDob = dobYear ? yearPart === dobYear : null;
+  const yearOk = dobYear ? yearPart === dobYear : null;
   if (dobYear && yearPart !== dobYear) {
     warnings.push(
       `জন্ম সাল (${dobYear}) এবং নিবন্ধন নম্বরের প্রথম ৪ ডিজিট (${yearPart}) মিলছে না—গ্রিন লাইন বা অস্পষ্টতার কারণে ভুল হতে পারে, দয়া করে যাচাই করুন।`
@@ -78,20 +96,25 @@ export function validateBirthRegNumber(
   }
 
   const isBegampurCode = geoCodePart === BEGAMPUR_GEO_CODE;
-  const mentionsBegampur = /বেগমপুর|begampur|begunbari/i.test(unionHintText);
   if (mentionsBegampur && !isBegampurCode) {
     warnings.push(
       `বেগমপুর ইউনিয়নের কোড সাধারণত ${BEGAMPUR_GEO_CODE} হয়, কিন্তু এখানে ${geoCodePart} পড়া হয়েছে—কার্ড দেখে নিশ্চিত হয়ে নিন।`
     );
   }
 
+  const needsCheck =
+    yearOk === false || (mentionsBegampur && !isBegampurCode) || warnings.length > 0;
+
   return {
     isSeventeenDigit: true,
     yearPart,
     geoCodePart,
     serialPart,
-    yearMatchesDob,
+    expectedYear: dobYear,
+    yearOk,
+    yearMatchesDob: yearOk,
     isBegampurCode,
+    needsCheck,
     warnings,
   };
 }

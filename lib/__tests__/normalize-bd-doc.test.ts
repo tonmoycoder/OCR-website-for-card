@@ -9,15 +9,17 @@ import {
   normalizeDob,
   normalizeExtractedData,
   normalizeIdNumber,
+  reconcileBoxedIdNumber,
   toEnglishDigits,
+  UNCLEAR_BOXED_ID_WARNING,
 } from '../normalize-bd-doc';
 import {
   buildVisionPrompt,
   buildVisionSchema,
   classifyProviderError,
   parseGeminiJsonSafe,
-} from '../ai-provider';
-import { parseOfflineOcrText } from '../offline-ocr';
+} from '../vision-engine';
+import { COMPRESS_CONFIG } from '../compress-image';
 import {
   computeAgeFromDob,
   repairBrokenBanglaSpacing,
@@ -208,25 +210,6 @@ describe('API error classification, transliteration, and truncated JSON recovery
     expect(transliterateBanglaNameToEnglish('মো ঃ র জ ব আ লী')).toBe('MD ROJOB ALI');
     expect(transliterateBanglaNameToEnglish('মোছাঃ নারগিছ খাতুন')).toBe('MST NARGIS KHATUN');
   });
-
-  it('parses offline Tesseract raw text into 8 structured NID fields', () => {
-    const raw = `Government of the People's Republic of Bangladesh
-National ID Card
-নাম: মোঃ বদর উদ্দিন
-Name: MD BADUR UDDIN
-পিতা: চাঁদ আলী মন্ডল
-মাতা: খোদেজা খাতুন
-Date of Birth: 12 Jul 1953
-NID No. 195 138 6794`;
-    const parsed = parseOfflineOcrText(raw, true);
-    expect(parsed.englishName).toBe('MD BADUR UDDIN');
-    expect(parsed.fatherNameBangla).toBe('চাঁদ আলী মন্ডল');
-    expect(parsed.fatherNameEnglish).toBe('CHAND ALI MONDAL');
-    expect(parsed.motherNameBangla).toBe('খোদেজা খাতুন');
-    expect(parsed.motherNameEnglish).toBe('KHODEJA KHATUN');
-    expect(parsed.dob).toBe('12/07/1953');
-    expect(parsed.idNumber).toBe('1951386794');
-  });
 });
 
 describe('v3.0 ALL-CAPS enforcement & non-hallucinating BRC validator', () => {
@@ -283,9 +266,26 @@ describe('v3.0 ALL-CAPS enforcement & non-hallucinating BRC validator', () => {
     expect(valid.yearPart).toBe('2011');
     expect(valid.geoCodePart).toBe(BEGAMPUR_GEO_CODE);
     expect(valid.serialPart).toBe('115009');
+    expect(valid.expectedYear).toBe('2011');
+    expect(valid.yearOk).toBe(true);
     expect(valid.yearMatchesDob).toBe(true);
     expect(valid.isBegampurCode).toBe(true);
+    expect(valid.needsCheck).toBe(false);
     expect(valid.warnings).toEqual([]);
+
+    // Valid non-Begampur 17-digit BRC does NOT falsely trigger needsCheck
+    const validOtherUnion = validateBirthRegNumber(
+      '20112612626115009',
+      '30/12/2011',
+      'BIRTH_CERT_DIGITAL',
+      'শ্যামপুর ইউনিয়ন পরিষদ'
+    );
+    expect(validOtherUnion.isSeventeenDigit).toBe(true);
+    expect(validOtherUnion.expectedYear).toBe('2011');
+    expect(validOtherUnion.yearOk).toBe(true);
+    expect(validOtherUnion.isBegampurCode).toBe(false);
+    expect(validOtherUnion.needsCheck).toBe(false);
+    expect(validOtherUnion.warnings).toEqual([]);
 
     // Green-line damaged year digit: NEVER mutate idNumber, emit clear warning instead
     const damaged = normalizeExtractedData({
@@ -296,7 +296,10 @@ describe('v3.0 ALL-CAPS enforcement & non-hallucinating BRC validator', () => {
       idNumber: '20171812323115009',
     });
     expect(damaged.idNumber).toBe('20171812323115009');
+    expect(damaged.brcSegments?.expectedYear).toBe('2011');
+    expect(damaged.brcSegments?.yearOk).toBe(false);
     expect(damaged.brcSegments?.yearMatchesDob).toBe(false);
+    expect(damaged.brcSegments?.needsCheck).toBe(true);
     expect(damaged.warnings.some((w) => w.includes('2011') && w.includes('2017'))).toBe(true);
 
     // Wrong Begampur union geo code: NEVER mutate idNumber, flag 1812323 warning
@@ -309,7 +312,34 @@ describe('v3.0 ALL-CAPS enforcement & non-hallucinating BRC validator', () => {
     });
     expect(wrongUnion.idNumber).toBe('20111812823115009');
     expect(wrongUnion.brcSegments?.isBegampurCode).toBe(false);
+    expect(wrongUnion.brcSegments?.needsCheck).toBe(true);
     expect(wrongUnion.warnings.some((w) => w.includes('1812323'))).toBe(true);
+
+    // 13-digit and 15-digit non-17-digit BRCs set isSeventeenDigit=false & needsCheck=true without mutation
+    const old13 = validateBirthRegNumber('1995181232301', '10/05/1995', 'BIRTH_CERT_OLD');
+    expect(old13.isSeventeenDigit).toBe(false);
+    expect(old13.yearOk).toBe(true);
+    expect(old13.yearMatchesDob).toBe(true);
+    expect(old13.needsCheck).toBe(true);
+    expect(old13.warnings).toEqual([]);
+
+    const short15 = validateBirthRegNumber('201118123231150', '30/12/2011', 'BIRTH_CERT_OLD');
+    expect(short15.isSeventeenDigit).toBe(false);
+    expect(short15.needsCheck).toBe(true);
+    expect(short15.warnings.length).toBe(1);
+
+    // Unknown/malformed DOB produces expectedYear='' and yearOk=null / yearMatchesDob=null
+    const unknownDob = validateBirthRegNumber('20111812323115009', '', 'BIRTH_CERT_DIGITAL');
+    expect(unknownDob.expectedYear).toBe('');
+    expect(unknownDob.yearOk).toBeNull();
+    expect(unknownDob.yearMatchesDob).toBeNull();
+    expect(unknownDob.needsCheck).toBe(false);
+
+    // Non-BRC document types return neutral BrcSegmentCheck with needsCheck=false
+    const nidCheck = validateBirthRegNumber('3751281308', '10/06/1971', 'NID');
+    expect(nidCheck.isSeventeenDigit).toBe(false);
+    expect(nidCheck.needsCheck).toBe(false);
+    expect(nidCheck.warnings).toEqual([]);
   });
 });
 
@@ -352,25 +382,99 @@ describe('v3.1 Selective Parent English Dual-Mode (low-token vs full)', () => {
     expect(result.dob).toBe('13/04/2001');
     expect(result.idNumber).toBe('3751281308');
   });
+});
 
-  it('handles Digital BRC where Mother is printed above Father and populates parent English when enabled', () => {
-    const digitalBrcRaw = `Birth Registration Certificate
-    Birth Registration Number 20081812323113247
-    Date of Birth: 30/08/2008
-    নাম: মোঃ ওয়ালিদ হোসেন
-    Name: Md Oialid Hossen
-    মাতা: মোছাঃ রেহেনা খাতুন
-    Mother: Mst Rehana Khatun
-    পিতা: মোঃ হাবিবুর রহমান
-    Father: Md Habibur Rahman`;
+describe('v4.0 boxedDigitsSpaced reconciliation & compression config', () => {
+  it('recovers missing digit from valid 17-digit boxedDigitsSpaced and 10-digit NID', () => {
+    const res = normalizeExtractedData({
+      documentType: 'BIRTH_CERT_OLD',
+      banglaName: 'মোছাঃ জামিলা আক্তার',
+      dob: '23/01/2015',
+      boxedDigitsSpaced: '২ ০ ১ ৫ ১ ৮ ১ ২ ৩ ২ ৩ ১ ০ ২ ৭ ৮ ৫',
+      idNumber: '2015181232310278', // 16 digits (dropped last digit)
+    });
+    expect(res.idNumber).toBe('20151812323102785');
+    expect(res.brcSegments?.isSeventeenDigit).toBe(true);
+    expect(res.warnings).toEqual([]);
 
-    const parsed = parseOfflineOcrText(digitalBrcRaw, true, true);
-    expect(parsed.documentType).toBe('BIRTH_CERT_DIGITAL');
-    expect(parsed.motherNameBangla).toBe('মোছাঃ রেহেনা খাতুন');
-    expect(parsed.motherNameEnglish).toBe('MST REHANA KHATUN');
-    expect(parsed.fatherNameBangla).toBe('মোঃ হাবিবুর রহমান');
-    expect(parsed.fatherNameEnglish).toBe('MD HABIBUR RAHMAN');
-    expect(parsed.dob).toBe('30/08/2008');
-    expect(parsed.idNumber).toBe('20081812323113247');
+    const nidRecovered = normalizeExtractedData({
+      documentType: 'NID',
+      banglaName: 'মোঃ বদর উদ্দিন',
+      dob: '10/06/1971',
+      boxedDigitsSpaced: '3 7 5 1 2 8 1 3 0 8',
+      idNumber: '375128130', // 9 digits (missing last digit)
+    });
+    expect(nidRecovered.idNumber).toBe('3751281308');
+    expect(nidRecovered.warnings).toEqual([]);
+  });
+
+  it('keeps valid idNumber when boxedDigitsSpaced is incomplete (without ?) and falls back when both invalid', () => {
+    const keepValidId = reconcileBoxedIdNumber('3751281308', '3 7 5 1 2 8 1 3 0', 'NID');
+    expect(keepValidId.idNumber).toBe('3751281308');
+    expect(keepValidId.warnings).toEqual([]);
+
+    const bothInvalid = reconcileBoxedIdNumber('', '1 2 3 4 5', 'NID');
+    expect(bothInvalid.idNumber).toBe('12345');
+  });
+
+  it('never fabricates ? digits and always emits unclear-box warning even when idNumber has valid length', () => {
+    const withIncompleteId = reconcileBoxedIdNumber(
+      '2015181232310275',
+      '2 0 1 5 1 8 1 2 3 2 3 1 0 2 7 ? 5',
+      'BIRTH_CERT_OLD'
+    );
+    expect(withIncompleteId.idNumber).toBe('2015181232310275');
+    expect(withIncompleteId.warnings).toContain(UNCLEAR_BOXED_ID_WARNING);
+
+    const withValidIdStillWarns = reconcileBoxedIdNumber(
+      '20151812323102785',
+      '২ ০ ১ ৫ ১ ৮ ১ ২ ৩ ২ ৩ ১ ০ ২ ৭ ? ৫',
+      'BIRTH_CERT_OLD'
+    );
+    expect(withValidIdStillWarns.idNumber).toBe('20151812323102785');
+    expect(withValidIdStillWarns.warnings).toContain(UNCLEAR_BOXED_ID_WARNING);
+
+    const normalizedWithQuestion = normalizeExtractedData({
+      documentType: 'BIRTH_CERT_OLD',
+      banglaName: 'মোঃ টেস্ট নাম',
+      dob: '23/01/2015',
+      boxedDigitsSpaced: '2 0 1 5 1 8 1 2 3 2 3 1 0 2 7 ? 5',
+      idNumber: '20151812323102785',
+    });
+    expect(normalizedWithQuestion.idNumber).toBe('20151812323102785');
+    expect(normalizedWithQuestion.warnings).toContain(UNCLEAR_BOXED_ID_WARNING);
+  });
+
+  it('prefers boxedDigitsSpaced and emits discrepancy warning when both valid lengths disagree', () => {
+    const res = normalizeExtractedData({
+      documentType: 'BIRTH_CERT_OLD',
+      banglaName: 'মোঃ শিমুল হোসেন',
+      dob: '23/01/2015',
+      boxedDigitsSpaced: '2 0 1 5 1 8 1 2 3 2 3 1 0 2 7 8 5',
+      idNumber: '20151812323102786',
+    });
+    expect(res.idNumber).toBe('20151812323102785');
+    expect(res.warnings.some((w) => w.includes('অমিল'))).toBe(true);
+  });
+
+  it('respects skipBoxedReconcile so user edits and manual assist are never overwritten or warned for ?', () => {
+    const res = normalizeExtractedData(
+      {
+        documentType: 'BIRTH_CERT_OLD',
+        banglaName: 'মোঃ শিমুল হোসেন',
+        dob: '23/01/2015',
+        boxedDigitsSpaced: '2 0 1 7 1 8 1 2 8 2 3 1 ? 2 7 8 5',
+        idNumber: '20151812323102785',
+      },
+      { padZero: true, includeParentEnglish: false, skipBoxedReconcile: true }
+    );
+    expect(res.idNumber).toBe('20151812323102785');
+    expect(res.warnings).not.toContain(UNCLEAR_BOXED_ID_WARNING);
+  });
+
+  it('exports v4.0 compression config (1600px, 0.92 JPEG quality, 1.2MB soft cap)', () => {
+    expect(COMPRESS_CONFIG.maxDimension).toBe(1600);
+    expect(COMPRESS_CONFIG.jpegQuality).toBe(0.92);
+    expect(COMPRESS_CONFIG.softMaxBytes).toBe(1200 * 1024);
   });
 });

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { AiProviderError, extractBdDocumentWithAi } from '@/lib/ai-provider';
+import { AiProviderError, extractBdDocumentWithAi } from '@/lib/vision-engine';
 import { isRequestAuthorized } from '@/lib/pin-auth';
 
 // Closest Vercel region to Bangladesh

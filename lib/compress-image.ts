@@ -14,9 +14,16 @@ export interface ProcessedImageResult {
   sizeBytes: number;
 }
 
-const MAX_DIMENSION = 1350;
-const JPEG_QUALITY = 0.84;
-const SOFT_MAX_BYTES = 260 * 1024; // Target 130KB-220KB with crisp A4 & NID legibility
+const MAX_DIMENSION = 1600;
+const JPEG_QUALITY = 0.92;
+const SOFT_MAX_BYTES = 1200 * 1024; // 1.2 MB soft cap so normal cards stay at exact 0.92 well below 4 MB /api/scan limit
+const MIN_JPEG_QUALITY = 0.84;
+
+export const COMPRESS_CONFIG = {
+  maxDimension: MAX_DIMENSION,
+  jpegQuality: JPEG_QUALITY,
+  softMaxBytes: SOFT_MAX_BYTES,
+} as const;
 
 function loadHtmlImage(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -130,7 +137,7 @@ export async function processImageForScan(
       ? Math.min(rotCanvas.height - sy, Math.round(cropArea.height))
       : rotCanvas.height;
 
-    // Step 3: Scale longest edge to 1350px (crisp A4 Bangla certificates & NID matras, lightweight upload)
+    // Step 3: Scale longest edge to 1600px (crisp A4 Bangla certificates & NID matras, lightweight upload)
     const longestSide = Math.max(sw, sh);
     const scale = longestSide > MAX_DIMENSION ? MAX_DIMENSION / longestSide : 1;
     const outWidth = Math.max(1, Math.round(sw * scale));
@@ -149,11 +156,11 @@ export async function processImageForScan(
     outCtx.imageSmoothingQuality = 'high';
     outCtx.drawImage(rotCanvas, sx, sy, sw, sh, 0, 0, outWidth, outHeight);
 
-    // Step 4: Export crisp JPEG at quality 0.84 (target 130KB-220KB)
+    // Step 4: Export crisp JPEG at quality 0.92 (soft cap 1.2 MB, floor 0.84)
     let quality = JPEG_QUALITY;
     let blob = await canvasToJpegBlob(outCanvas, quality);
-    while (blob.size > SOFT_MAX_BYTES && quality > 0.72) {
-      quality = Math.max(0.72, Number((quality - 0.04).toFixed(2)));
+    while (blob.size > SOFT_MAX_BYTES && quality > MIN_JPEG_QUALITY) {
+      quality = Math.max(MIN_JPEG_QUALITY, Number((quality - 0.02).toFixed(2)));
       blob = await canvasToJpegBlob(outCanvas, quality);
     }
 

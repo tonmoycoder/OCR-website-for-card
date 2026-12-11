@@ -13,7 +13,15 @@ export function buildVisionSchema(includeParentEnglish: boolean) {
     fatherNameBangla: { type: Type.STRING },
     motherNameBangla: { type: Type.STRING },
     dob: { type: Type.STRING },
-    idNumber: { type: Type.STRING },
+    boxedDigitsSpaced: {
+      type: Type.STRING,
+      description:
+        'For boxed/grid BRC or spaced NID numbers, transcribe every visible box/digit left-to-right separated by single spaces (use ? for any completely illegible digit); empty string if not applicable.',
+    },
+    idNumber: {
+      type: Type.STRING,
+      description: 'Continuous English digits 0-9 only, no spaces or separators.',
+    },
   };
 
   const baseRequired = [
@@ -25,6 +33,7 @@ export function buildVisionSchema(includeParentEnglish: boolean) {
     'fatherNameBangla',
     'motherNameBangla',
     'dob',
+    'boxedDigitsSpaced',
     'idNumber',
   ];
 
@@ -55,17 +64,20 @@ export function buildVisionSchema(includeParentEnglish: boolean) {
   };
 }
 
-export function buildVisionPrompt(includeParentEnglish: boolean): string {
+export function buildGroundedPrompt(includeParentEnglish: boolean): string {
   const parentEnglishRule = includeParentEnglish
-    ? `- fatherNameEnglish & motherNameEnglish: REQUIRED in ALL CAPS. If printed in English on the document, copy verbatim in UPPERCASE (is...Generated=false). If ONLY printed in Bangla (e.g., NID or old BRC), ALWAYS transliterate into standard Bangladeshi English spelling in UPPERCASE (e.g., "মোঃ মছেদ" -> "MD MOSAD", "মোছাঃ নারগিছ খাতুন" -> "MST NARGIS KHATUN") and set is...Generated=true.`
-    : `- Do NOT generate English names for Father or Mother; extract ONLY their exact Bangla names in fatherNameBangla and motherNameBangla.`;
+    ? `fatherNameEnglish & motherNameEnglish: REQUIRED in ALL CAPS. If printed in English on the document, copy verbatim in ALL CAPS (isFatherEnglishGenerated=false / isMotherEnglishGenerated=false). If printed ONLY in Bangla (e.g., NID or Old BRC), transliterate from the extracted Bangla name into standard Bangladeshi English in ALL CAPS (applying prefix mappings মোঃ->MD, মোছাঃ->MST, মহাঃ->MAHA) and set the corresponding is...Generated=true.`
+    : `Do NOT generate English names for Father or Mother; extract ONLY their exact Bangla names in fatherNameBangla and motherNameBangla.`;
 
-  return `Precision OCR for Bangladesh NID & Birth Registration Certificates.
-CRITICAL ACCURACY RULES:
-1. VERBATIM BANGLA (ZERO AUTOCORRECT): Read exact printed Bengali glyphs. Never alter rare spellings ("নারগিছ"≠"নারগিস", "মছেদ"≠"মোর্শেদ", "সুরস"≠"সুরেশ"). Distinguish ছ/স, ব/র, ন/ল, ম/স and digits 3/8, 5/6, 1/7, ০/৩/৬/৯ carefully. Join broken single-letter spaces ("রজব", NOT "র জ ব"), keep prefixes ("মোঃ", "মোছাঃ", "মহাঃ" — NOT "মো:"), strip labels ("নাম:", "পিতা:", "মাতা:") & trailing "।".
-2. PARENT ORDER TRAP: On NID & Old BRC, Father ("পিতা") is above Mother ("মাতা"). On Digital Bilingual BRC, Mother ("মাতা") is printed ABOVE Father ("পিতা") — ALWAYS match by label, NEVER by vertical position!
-3. PHONE GREEN-LINE ARTIFACT: Ignore bright vertical green/white LCD screen lines cutting across photographed phone screens; NEVER hallucinate obscured digits.
-4. PERSON ENGLISH NAME: Return englishName in ALL CAPS. Copy printed English verbatim (isEnglishNameGenerated=false); if Bangla-only old BRC, transliterate to standard BD English in ALL CAPS (isEnglishNameGenerated=true).
-5. ${parentEnglishRule}
-6. DATES & IDs: dob strictly English DD/MM/YYYY (subject's birth date, NOT issue date). idNumber strictly English digits 0-9, NO spaces/box lines (NID: 10/13/17 digits; BRC: 17/13 digits — convert all Bangla digits ০-৯). Extract unionName if visible, else "".`;
+  return `Zero-hallucination precision OCR for Bangladesh NID and Birth Registration Certificates (Digital & Old Boxed BRC).
+CRITICAL GROUNDING RULES:
+1. VERBATIM BANGLA (ZERO AUTOCORRECT): Transcribe the exact printed Bengali glyphs character-by-character without guessing or modernizing spellings. Carefully distinguish similar glyphs (ছ/স, ব/র, ন/ল, ম/স, য/য়) and digits (3/8, 5/6, 1/7, ০/৩/৬/৯). Join OCR-split single-akshar spacing within a word while preserving separate words and honorific prefixes (মোঃ, মোছাঃ, মহাঃ). Strip field labels (নাম:, পিতা:, মাতা:, পিতার নাম:, মাতার নাম:, Name:, Father:, Mother:, Father's Name:, Mother's Name:) and trailing "।".
+2. PARENT ORDER TRAP: On NID & Old BRC, Father ("পিতা") is above Mother ("মাতা"). On Digital Bilingual BRC, Mother ("মাতা") is printed ABOVE Father ("পিতা") — ALWAYS match by explicit field label, NEVER by vertical position.
+3. GREEN-LINE & GLARE ARTIFACT RULE: Ignore bright vertical green/white phone LCD screen lines, camera reflections, or glare cutting across the image. NEVER invent, guess, or fabricate obscured digits; emit "?" in boxedDigitsSpaced for any box/digit that is completely unreadable.
+4. BOXED BRC & ID NUMBER GROUNDING: For boxed/grid BRC or spaced NID numbers, transcribe every visible box/digit strictly left-to-right separated by single spaces in boxedDigitsSpaced (converting Bangla digits ০-৯ to English 0-9, using "?" only when completely illegible; "" if not boxed/spaced). In idNumber, emit continuous English digits 0-9 only (NID: 10/13/17 digits; BRC: 17/13 digits) with no spaces or separators.
+5. SUBJECT ENGLISH NAME: Return englishName in ALL CAPS. If printed on the card, copy verbatim in ALL CAPS (isEnglishNameGenerated=false). If absent (e.g., Bangla-only Old BRC), transliterate from banglaName into standard Bangladeshi English in ALL CAPS (মোঃ->MD, মোছাঃ->MST, মহাঃ->MAHA) and set isEnglishNameGenerated=true.
+6. PARENT ENGLISH NAMES: ${parentEnglishRule}
+7. DATES & UNION: Extract dob strictly as English DD/MM/YYYY (the subject's birth date, NEVER the issue/registration date). Extract unionName from the issuing Union Parishad / Municipality header if visible, otherwise "".`;
 }
+
+export const buildVisionPrompt = buildGroundedPrompt;

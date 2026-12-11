@@ -1,7 +1,11 @@
 import { GoogleGenAI, MediaResolution, ThinkingLevel } from '@google/genai';
 import { z } from 'zod';
 import { extractWithGoogleCloudVision } from './cloud-vision';
-import { buildVisionPrompt, buildVisionSchema } from './gemini-schema';
+import {
+  buildGroundedPrompt,
+  buildVisionPrompt,
+  buildVisionSchema,
+} from './gemini-schema';
 import {
   normalizeDob,
   normalizeExtractedData,
@@ -9,7 +13,7 @@ import {
   type ExtractedPersonData,
 } from './normalize-bd-doc';
 
-export { buildVisionPrompt, buildVisionSchema };
+export { buildGroundedPrompt, buildVisionPrompt, buildVisionSchema };
 
 const RawExtractionSchema = z.object({
   documentType: z
@@ -26,6 +30,7 @@ const RawExtractionSchema = z.object({
   motherNameEnglish: z.string().optional().default(''),
   isMotherEnglishGenerated: z.boolean().optional().default(false),
   dob: z.string().default(''),
+  boxedDigitsSpaced: z.string().optional().default(''),
   idNumber: z.string().default(''),
 });
 
@@ -71,7 +76,14 @@ export class AiProviderError extends Error {
   }
 }
 
-// 60s/5m Circuit Breaker: skip dead/rate-limited keys or models in 0ms
+export const CASCADE_DEADLINE_MS = 22_000;
+const MIN_REMAINING_BUDGET_MS = 2_500;
+const MAX_TRANSIENT_ATTEMPTS = 3;
+const AUTH_COOLDOWN_MS = 300_000; // 5 minutes
+const QUOTA_COOLDOWN_MS = 60_000; // 60 seconds
+const NOT_FOUND_COOLDOWN_MS = 1_800_000; // 30 minutes
+
+// Per-key and per-(key,model) circuit breaker
 const cooldownUntil = new Map<string, number>();
 
 export function clearProviderCooldowns() {
@@ -92,16 +104,33 @@ function markCooldown(id: string, ms: number) {
   cooldownUntil.set(id, Date.now() + ms);
 }
 
-// Non-deprecated Gemini models verified against @google/genai v3.8+
-const FAST_MODEL_CASCADE = [
+export const FAST_MODEL_CASCADE = [
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
   'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
 ] as const;
 
-const DEEP_MODEL_CASCADE = [
+export const DEEP_MODEL_CASCADE = [
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash',
   'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
 ] as const;
+
+export function buildThinkingConfig(
+  model: string,
+  deepMode: boolean
+): { thinkingBudget: number } | { thinkingLevel: ThinkingLevel } {
+  if (model.startsWith('gemini-2.5')) {
+    return { thinkingBudget: deepMode ? 512 : 0 };
+  }
+  return {
+    thinkingLevel: deepMode ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+  };
+}
 
 export function collectGeminiKeys(): string[] {
   const multi = (process.env.GEMINI_API_KEYS ?? '')
@@ -150,7 +179,12 @@ export function classifyProviderError(err: unknown): {
     return { status: 429, kind: 'quota', detail };
   }
 
-  if (status === 404 || msg.includes('not found') || msg.includes('no longer available')) {
+  if (
+    status === 404 ||
+    msg.includes('not found') ||
+    msg.includes('not_found') ||
+    msg.includes('no longer available')
+  ) {
     return { status: 404, kind: 'not_found', detail };
   }
 
@@ -220,12 +254,14 @@ export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
           motherNameEnglish: pick('motherNameEnglish'),
           isMotherEnglishGenerated: /"isMotherEnglishGenerated"\s*:\s*true/.test(cleaned),
           dob: pick('dob'),
+          boxedDigitsSpaced: pick('boxedDigitsSpaced'),
           idNumber: pick('idNumber'),
         };
         if (
           recovered.banglaName ||
           recovered.englishName ||
           recovered.idNumber ||
+          recovered.boxedDigitsSpaced ||
           recovered.dob
         ) {
           return RawExtractionSchema.parse(recovered);
@@ -259,10 +295,10 @@ async function runGeminiGenerateContent(
   base64Image: string,
   mimeType: string,
   deepMode: boolean,
-  includeParentEnglish: boolean
+  includeParentEnglish: boolean,
+  timeoutMs: number
 ): Promise<RawExtractionResult> {
   const ai = new GoogleGenAI({ apiKey });
-  const timeoutMs = deepMode ? 20000 : 14000;
 
   const res = await withTimeout(
     ai.models.generateContent({
@@ -272,7 +308,7 @@ async function runGeminiGenerateContent(
           role: 'user',
           parts: [
             { inlineData: { data: base64Image, mimeType } },
-            { text: buildVisionPrompt(includeParentEnglish) },
+            { text: buildGroundedPrompt(includeParentEnglish) },
           ],
         },
       ],
@@ -285,9 +321,7 @@ async function runGeminiGenerateContent(
           unknown
         >,
         mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
-        thinkingConfig: {
-          thinkingLevel: deepMode ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
-        },
+        thinkingConfig: buildThinkingConfig(model, deepMode),
       },
     }),
     timeoutMs
@@ -309,44 +343,48 @@ async function runGeminiGenerateContent(
 async function runOpenRouterFallback(
   base64Image: string,
   mimeType: string,
-  includeParentEnglish: boolean
+  includeParentEnglish: boolean,
+  timeoutMs: number
 ): Promise<RawExtractionResult | null> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) return null;
 
   const model =
     process.env.OPENROUTER_MODEL?.trim() || 'google/gemma-3-27b-it:free';
-  const promptText = buildVisionPrompt(includeParentEnglish);
-  const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      max_tokens: includeParentEnglish ? 768 : 480,
-      messages: [
-        { role: 'system', content: promptText },
-        {
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: includeParentEnglish
-                ? 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, fatherNameEnglish, isFatherEnglishGenerated, motherNameBangla, motherNameEnglish, isMotherEnglishGenerated, dob, idNumber.'
-                : 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, motherNameBangla, dob, idNumber.',
-            },
-            {
-              type: 'image_url',
-              image_url: { url: `data:${mimeType};base64,${base64Image}` },
-            },
-          ],
-        },
-      ],
+  const promptText = buildGroundedPrompt(includeParentEnglish);
+  const response = await withTimeout(
+    fetch('https://openrouter.ai/api/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: includeParentEnglish ? 768 : 480,
+        messages: [
+          { role: 'system', content: promptText },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: includeParentEnglish
+                  ? 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, fatherNameEnglish, isFatherEnglishGenerated, motherNameBangla, motherNameEnglish, isMotherEnglishGenerated, dob, boxedDigitsSpaced, idNumber.'
+                  : 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, motherNameBangla, dob, boxedDigitsSpaced, idNumber.',
+              },
+              {
+                type: 'image_url',
+                image_url: { url: `data:${mimeType};base64,${base64Image}` },
+              },
+            ],
+          },
+        ],
+      }),
     }),
-  });
+    timeoutMs
+  );
 
   if (!response.ok) return null;
   const json = (await response.json()) as {
@@ -360,7 +398,8 @@ async function runOpenRouterFallback(
 
 async function runOcrSpaceBackup(
   base64Image: string,
-  mimeType: string
+  mimeType: string,
+  timeoutMs: number
 ): Promise<RawExtractionResult | null> {
   const ocrKey = process.env.OCR_SPACE_API_KEY?.trim();
   if (!ocrKey) return null;
@@ -371,10 +410,13 @@ async function runOcrSpaceBackup(
   form.append('language', 'eng');
   form.append('base64Image', `data:${mimeType};base64,${base64Image}`);
 
-  const res = await fetch('https://api.ocr.space/parse/image', {
-    method: 'POST',
-    body: form,
-  });
+  const res = await withTimeout(
+    fetch('https://api.ocr.space/parse/image', {
+      method: 'POST',
+      body: form,
+    }),
+    timeoutMs
+  );
 
   if (!res.ok) return null;
   const json = (await res.json()) as {
@@ -414,6 +456,7 @@ async function runOcrSpaceBackup(
     motherNameEnglish: '',
     isMotherEnglishGenerated: false,
     dob: dobMatch ? normalizeDob(dobMatch) : '',
+    boxedDigitsSpaced: '',
     idNumber: idMatch,
   };
 }
@@ -421,7 +464,8 @@ async function runOcrSpaceBackup(
 async function runOpenAiCompatibleFallback(
   base64Image: string,
   mimeType: string,
-  includeParentEnglish: boolean
+  includeParentEnglish: boolean,
+  timeoutMs: number
 ): Promise<RawExtractionResult | null> {
   const baseUrl = process.env.FALLBACK_API_BASE_URL?.trim();
   const apiKey = process.env.FALLBACK_API_KEY?.trim();
@@ -429,35 +473,38 @@ async function runOpenAiCompatibleFallback(
 
   const model = process.env.FALLBACK_MODEL?.trim() || 'gemini-4-hydrogen';
   const endpoint = `${baseUrl.replace(/\/+$/, '')}/chat/completions`;
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0,
-      max_tokens: includeParentEnglish ? 768 : 480,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: buildVisionPrompt(includeParentEnglish) },
-        {
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: 'Extract JSON matching schema.',
-            },
-            {
-              type: 'image_url',
-              image_url: { url: `data:${mimeType};base64,${base64Image}` },
-            },
-          ],
-        },
-      ],
+  const response = await withTimeout(
+    fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: includeParentEnglish ? 768 : 480,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: buildGroundedPrompt(includeParentEnglish) },
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'Extract JSON matching schema including boxedDigitsSpaced.',
+              },
+              {
+                type: 'image_url',
+                image_url: { url: `data:${mimeType};base64,${base64Image}` },
+              },
+            ],
+          },
+        ],
+      }),
     }),
-  });
+    timeoutMs
+  );
 
   if (!response.ok) return null;
   const json = (await response.json()) as {
@@ -482,6 +529,8 @@ export async function extractBdDocumentWithAi(
   const padZero = options.padZero ?? true;
   const deepMode = options.deepScan ?? false;
   const includeParentEnglish = options.includeParentEnglish ?? false;
+
+  const remainingBudget = () => CASCADE_DEADLINE_MS - (Date.now() - t0);
 
   // Optional Google Lens engine (Cloud Vision DOCUMENT_TEXT_DETECTION)
   try {
@@ -520,20 +569,31 @@ export async function extractBdDocumentWithAi(
   const failureNotes: string[] = [];
   let sawQuota = false;
   let sawAuthOnly = true;
-  let attempts = 0;
-  const MAX_ATTEMPTS = 2;
+  let transientAttempts = 0;
 
-  for (let keyIndex = 0; keyIndex < keys.length && attempts < MAX_ATTEMPTS; keyIndex += 1) {
+  for (
+    let keyIndex = 0;
+    keyIndex < keys.length && transientAttempts < MAX_TRANSIENT_ATTEMPTS;
+    keyIndex += 1
+  ) {
     const keyTag = `key:${keyIndex}`;
     if (isCoolingDown(keyTag)) continue;
     const apiKey = keys[keyIndex];
 
     for (const model of models) {
-      if (attempts >= MAX_ATTEMPTS) break;
+      if (transientAttempts >= MAX_TRANSIENT_ATTEMPTS) break;
+
+      const remainingMs = remainingBudget();
+      if (remainingMs < MIN_REMAINING_BUDGET_MS) {
+        failureNotes.push(`deadline(${remainingMs}ms)`);
+        break;
+      }
+
       const pairTag = `${keyTag}:${model}`;
       if (isCoolingDown(pairTag)) continue;
 
-      attempts += 1;
+      const attemptTimeoutMs = Math.min(deepMode ? 20_000 : 14_000, remainingMs);
+
       try {
         const raw = await runGeminiGenerateContent(
           apiKey,
@@ -541,7 +601,8 @@ export async function extractBdDocumentWithAi(
           base64Image,
           mimeType,
           deepMode,
-          includeParentEnglish
+          includeParentEnglish,
+          attemptTimeoutMs
         );
         const normalized = normalizeExtractedData(raw, {
           padZero,
@@ -556,7 +617,7 @@ export async function extractBdDocumentWithAi(
 
         if (isAllCoreEmpty) {
           throw new AiProviderError(
-            'ছবি থেকে নাম, জন্ম তারিখ বা আইডি নম্বর পড়া যায়নি। অনুগ্রহ করে আরও স্পষ্ট ছবি দিন অথবা অফলাইন স্ক্যান ব্যবহার করুন।',
+            'ছবি থেকে নাম, জন্ম তারিখ বা আইডি নম্বর পড়া যায়নি। অনুগ্রহ করে ছবিটি ক্রপ করে আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
             422,
             'UNREADABLE',
             `model=${model} key#${keyIndex + 1} returned empty core fields`
@@ -581,89 +642,109 @@ export async function extractBdDocumentWithAi(
         failureNotes.push(`k${keyIndex + 1}/${model}:${info.status}(${info.detail.slice(0, 90)})`);
 
         if (info.kind === 'auth') {
-          markCooldown(keyTag, 300_000);
-          break;
+          markCooldown(keyTag, AUTH_COOLDOWN_MS);
+          break; // Does NOT consume transientAttempts
         }
 
         sawAuthOnly = false;
+
+        if (info.kind === 'not_found') {
+          markCooldown(pairTag, NOT_FOUND_COOLDOWN_MS);
+          continue; // Does NOT consume transientAttempts
+        }
+
+        transientAttempts += 1;
+
         if (info.kind === 'quota') {
           sawQuota = true;
-          markCooldown(pairTag, 45_000);
+          markCooldown(pairTag, QUOTA_COOLDOWN_MS);
         }
       }
     }
+
+    if (remainingBudget() < MIN_REMAINING_BUDGET_MS) {
+      break;
+    }
   }
 
-  // Fallback chain: OpenRouter -> OCR.space -> Custom OpenAI endpoint
-  try {
-    const openRouterBackup = await runOpenRouterFallback(
-      base64Image,
-      mimeType,
-      includeParentEnglish
-    );
-    if (openRouterBackup) {
-      return {
-        data: normalizeExtractedData(openRouterBackup, {
-          padZero,
-          includeParentEnglish,
-        }),
-        meta: {
-          elapsedMs: Date.now() - t0,
-          modelUsed: process.env.OPENROUTER_MODEL?.trim() || 'openrouter-free',
-          keyIndexUsed: 0,
-          deepScan: deepMode,
-          includeParentEnglish,
-        },
-      };
+  // Fallback chain: OpenRouter -> OCR.space -> Custom OpenAI endpoint (only while deadline budget >= 2500ms)
+  if (remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
+    try {
+      const openRouterBackup = await runOpenRouterFallback(
+        base64Image,
+        mimeType,
+        includeParentEnglish,
+        remainingBudget()
+      );
+      if (openRouterBackup) {
+        return {
+          data: normalizeExtractedData(openRouterBackup, {
+            padZero,
+            includeParentEnglish,
+          }),
+          meta: {
+            elapsedMs: Date.now() - t0,
+            modelUsed: process.env.OPENROUTER_MODEL?.trim() || 'openrouter-free',
+            keyIndexUsed: 0,
+            deepScan: deepMode,
+            includeParentEnglish,
+          },
+        };
+      }
+    } catch (err) {
+      failureNotes.push(`openrouter:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
     }
-  } catch (err) {
-    failureNotes.push(`openrouter:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
   }
 
-  try {
-    const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType);
-    if (ocrBackup) {
-      return {
-        data: normalizeExtractedData(ocrBackup, {
-          padZero,
-          includeParentEnglish,
-        }),
-        meta: {
-          elapsedMs: Date.now() - t0,
-          modelUsed: 'ocr-space-backup',
-          keyIndexUsed: 0,
-          deepScan: false,
-          includeParentEnglish,
-        },
-      };
+  if (remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
+    try {
+      const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType, remainingBudget());
+      if (ocrBackup) {
+        return {
+          data: normalizeExtractedData(ocrBackup, {
+            padZero,
+            includeParentEnglish,
+          }),
+          meta: {
+            elapsedMs: Date.now() - t0,
+            modelUsed: 'ocr-space-backup',
+            keyIndexUsed: 0,
+            deepScan: false,
+            includeParentEnglish,
+          },
+        };
+      }
+    } catch (err) {
+      failureNotes.push(`ocr-space:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
     }
-  } catch (err) {
-    failureNotes.push(`ocr-space:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
   }
 
-  try {
-    const oaiBackup = await runOpenAiCompatibleFallback(
-      base64Image,
-      mimeType,
-      includeParentEnglish
-    );
-    if (oaiBackup) {
-      return {
-        data: normalizeExtractedData(oaiBackup, {
-          padZero,
-          includeParentEnglish,
-        }),
-        meta: {
-          elapsedMs: Date.now() - t0,
-          modelUsed: process.env.FALLBACK_MODEL?.trim() || 'fallback',
-          keyIndexUsed: 0,
-          deepScan: false,
-          includeParentEnglish,
-        },
-      };
+  if (remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
+    try {
+      const oaiBackup = await runOpenAiCompatibleFallback(
+        base64Image,
+        mimeType,
+        includeParentEnglish,
+        remainingBudget()
+      );
+      if (oaiBackup) {
+        return {
+          data: normalizeExtractedData(oaiBackup, {
+            padZero,
+            includeParentEnglish,
+          }),
+          meta: {
+            elapsedMs: Date.now() - t0,
+            modelUsed: process.env.FALLBACK_MODEL?.trim() || 'fallback',
+            keyIndexUsed: 0,
+            deepScan: false,
+            includeParentEnglish,
+          },
+        };
+      }
+    } catch (err) {
+      failureNotes.push(`oai-fallback:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
     }
-  } catch (err) {
-    failureNotes.push(`oai-fallback:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
   }
 
   const debugSummary =
@@ -671,7 +752,7 @@ export async function extractBdDocumentWithAi(
 
   if (sawAuthOnly && failureNotes.length > 0) {
     throw new AiProviderError(
-      'Gemini API কী সঠিক নয় বা অনুমোদিত নয়। অনুগ্রহ করে Google AI Studio (aistudio.google.com/apikey) থেকে একটি "AIza..." কী যোগ করুন অথবা নিচের অফলাইন স্ক্যান ব্যবহার করুন।',
+      'Gemini API কী সঠিক নয় বা অনুমোদিত নয়। অনুগ্রহ করে সার্ভারের API কী যাচাই করে আবার চেষ্টা করুন।',
       401,
       'INVALID_KEY',
       debugSummary
@@ -680,7 +761,7 @@ export async function extractBdDocumentWithAi(
 
   if (sawQuota) {
     throw new AiProviderError(
-      'ফ্রি API কোটা আপাতত শেষ হয়েছে। কয়েক সেকেন্ড পর চেষ্টা করুন অথবা নিচের অফলাইন বাংলা+ইংরেজি স্ক্যান ব্যবহার করুন।',
+      'ফ্রি API কোটা আপাতত শেষ হয়েছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
       429,
       'QUOTA_EXCEEDED',
       debugSummary
@@ -688,7 +769,7 @@ export async function extractBdDocumentWithAi(
   }
 
   throw new AiProviderError(
-    'AI সার্ভার থেকে দ্রুত উত্তর পাওয়া যায়নি। নিচে ডিবাগ বিবরণ দেখুন বা অফলাইন স্ক্যান ব্যবহার করুন।',
+    'AI সার্ভার থেকে দ্রুত উত্তর পাওয়া যায়নি। ছবিটি আরও পরিষ্কারভাবে ক্রপ করে আবার চেষ্টা করুন বা গভীর স্ক্যান চালান।',
     502,
     'UPSTREAM_BUSY',
     debugSummary
