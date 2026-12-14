@@ -1,19 +1,27 @@
 'use client';
 
-import { Crop, Languages, Loader2, Play, Trash2 } from 'lucide-react';
+import { Crop, Cpu, Languages, Loader2, Play, Trash2 } from 'lucide-react';
 import {
   toBanglaDigits,
   type BatchCardItem,
   type BatchCardStatus,
 } from '@/lib/batch-queue';
+import type { ScanProviderPreference } from '@/lib/vision-engine';
 
 interface StagingStripProps {
   cards: readonly BatchCardItem[];
+  provider?: ScanProviderPreference;
   onToggleParentEnglish: (cardId: string) => void;
   onCropCard: (cardId: string) => void;
   onRemoveCard: (cardId: string) => void;
   onStartBatchScan: () => void;
 }
+
+const PROVIDER_LABEL: Record<ScanProviderPreference, string> = {
+  auto: 'Auto (Gemini → Sarvam)',
+  gemini: 'Gemini',
+  sarvam: 'Sarvam AI',
+};
 
 const STATUS_BADGE: Record<
   BatchCardStatus,
@@ -48,6 +56,7 @@ const STATUS_BADGE: Record<
 
 export function StagingStrip({
   cards,
+  provider = 'auto',
   onToggleParentEnglish,
   onCropCard,
   onRemoveCard,
@@ -83,9 +92,15 @@ export function StagingStrip({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="font-bangla text-sm font-bold text-slate-900 dark:text-slate-100">
-            স্ক্যান কিউ ({toBanglaDigits(activeCards.length)}টি কার্ড)
-          </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="font-bangla text-sm font-bold text-slate-900 dark:text-slate-100">
+              স্ক্যান কিউ ({toBanglaDigits(activeCards.length)}টি কার্ড)
+            </h2>
+            <span className="font-mono-code inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+              <Cpu className="h-3 w-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              {PROVIDER_LABEL[provider]}
+            </span>
+          </div>
           <p className="font-bangla text-xs text-slate-500 dark:text-slate-400">
             প্রতিটি কার্ডের পিতা-মাতার ইংরেজি প্রয়োজন হলে চালু করুন, তারপর স্ক্যান শুরু করুন
           </p>

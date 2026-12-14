@@ -252,6 +252,391 @@ export function transliterateBanglaNameToEnglish(banglaName: string): string {
     .toUpperCase();
 }
 
+const EN_TO_BN_LEXICON: Record<string, string> = (() => {
+  const rev: Record<string, string> = {};
+  for (const [bn, en] of Object.entries(BD_WORD_MAP)) {
+    const key = en.toUpperCase();
+    if (!rev[key]) {
+      rev[key] = bn;
+    }
+  }
+  return {
+    ...rev,
+    MD: 'মোঃ',
+    'MD.': 'মোঃ',
+    MOHAMMAD: 'মোহাম্মদ',
+    MOHAMMED: 'মোহাম্মদ',
+    MUHAMMAD: 'মুহাম্মদ',
+    MST: 'মোছাঃ',
+    'MST.': 'মোছাঃ',
+    MOSAMMAT: 'মোছাম্মৎ',
+    MOSA: 'মোছাঃ',
+    MAHA: 'মহাঃ',
+    'MAHA.': 'মহাঃ',
+    SRI: 'শ্রী',
+    SHREE: 'শ্রী',
+    ABDUL: 'আব্দুল',
+    ABDUR: 'আব্দুর',
+    ABDULLAH: 'আব্দুল্লাহ',
+    ABU: 'আবু',
+    AL: 'আল',
+    AMIN: 'আমিন',
+    AMINA: 'আমিনা',
+    ANISUR: 'আনিসুর',
+    ANOWAR: 'আনোয়ার',
+    ANWAR: 'আনোয়ার',
+    ARIF: 'আরিফ',
+    ASHRAFUL: 'আশরাফুল',
+    ASMA: 'আসমা',
+    AYESHA: 'আয়েশা',
+    AZAD: 'আজাদ',
+    BABU: 'বাবু',
+    BAHARI: 'বাহারী',
+    BASHIR: 'বশির',
+    BIBI: 'বিবি',
+    BILKIS: 'বিলকিস',
+    BISWAS: 'বিশ্বাস',
+    DAS: 'দাস',
+    DEWAN: 'দেওয়ান',
+    DULAL: 'দুলাল',
+    ELIAS: 'ইলিয়াস',
+    FARUK: 'ফারুক',
+    FARUQ: 'ফারুক',
+    FIROZ: 'ফিরোজ',
+    GAZI: 'গাজী',
+    GOLAM: 'গোলাম',
+    HABIB: 'হাবিব',
+    HAFIZ: 'হাফিজ',
+    HAMID: 'হামিদ',
+    HANIF: 'হানিফ',
+    HARUN: 'হারুন',
+    HASAN: 'হাসান',
+    HASSAN: 'হাসান',
+    HASHEM: 'হাশেম',
+    HASINA: 'হাসিনা',
+    HAZERA: 'হাজেরা',
+    HELENA: 'হেলেনা',
+    HOQUE: 'হক',
+    HOSEN: 'হোসেন',
+    HOSSEN: 'হোসেন',
+    HUSSAIN: 'হোসাইন',
+    IBRAHIM: 'ইব্রাহিম',
+    IDRIS: 'ইদ্রিস',
+    IKBAL: 'ইকবাল',
+    IQBAL: 'ইকবাল',
+    ISMAIL: 'ইসমাঈল',
+    JAHANGIR: 'জাহাঙ্গীর',
+    JALAL: 'জালাল',
+    JASHIM: 'জসিম',
+    JASIM: 'জসিম',
+    JHORNA: 'ঝর্ণা',
+    JITU: 'জিতু',
+    KABIR: 'কবির',
+    KAMAL: 'কামাল',
+    KAMRUL: 'কামরুল',
+    KARIM: 'করিম',
+    KASEM: 'কাসেম',
+    KAZI: 'কাজী',
+    KHALEK: 'খালেক',
+    KHALIL: 'খলিল',
+    KHOKON: 'খোকন',
+    KULSUM: 'কুলসুম',
+    LATIF: 'লতিফ',
+    LITON: 'লিটন',
+    LUTFAR: 'লুৎফর',
+    LUTFUR: 'লুৎফুর',
+    MAHBUB: 'মাহবুব',
+    MAHIM: 'মাহিম',
+    MAHMUD: 'মাহমুদ',
+    MAJED: 'মাজেদ',
+    MALEK: 'মালেক',
+    MAMUN: 'মামুন',
+    MANIK: 'মানিক',
+    MANNAN: 'মান্নান',
+    MANSUR: 'মনসুর',
+    MARUF: 'মারুফ',
+    MASUD: 'মাসুদ',
+    MATIN: 'মতিন',
+    MAZHARUL: 'মাজহারুল',
+    MEHEDI: 'মেহেদী',
+    MEHER: 'মেহের',
+    MIAH: 'মিয়া',
+    MINARA: 'মিনারা',
+    MIZANUR: 'মিজানুর',
+    MOJIBUR: 'মজিবুর',
+    MOKBUL: 'মকবুল',
+    MOMEN: 'মোমেন',
+    MOMOTAJ: 'মমতাজ',
+    MONIR: 'মনির',
+    MONIRUL: 'মনিরুল',
+    MONJU: 'মনজু',
+    MORIOM: 'মরিয়ম',
+    MORJINA: 'মর্জিনা',
+    MOSAROF: 'মোশারফ',
+    MOSHARAF: 'মোশারফ',
+    MOSTAFA: 'মোস্তফা',
+    MOSTAKIM: 'মোস্তাকিম',
+    MOTALEB: 'মোতালেব',
+    MOTIUR: 'মতিউর',
+    MOZAMMEL: 'মোজাম্মেল',
+    MUJIBUR: 'মুজিবুর',
+    MUNNI: 'মুন্নি',
+    NAHID: 'নাহিদ',
+    NAJMUL: 'নাজমুল',
+    NASIR: 'নাসির',
+    NASRIN: 'নাসরিন',
+    NAZRUL: 'নজরুল',
+    NEWAZ: 'নেওয়াজ',
+    NIPA: 'নিপা',
+    NOOR: 'নূর',
+    NURUL: 'নুরুল',
+    OMAR: 'ওমর',
+    OSMAN: 'ওসমান',
+    PARVEZ: 'পারভেজ',
+    PAUL: 'পাল',
+    RABIUL: 'রবিউল',
+    RAFIQ: 'রফিক',
+    RAFIQUL: 'রফিকুল',
+    RAHIM: 'রহিম',
+    RAJU: 'রাজু',
+    RAKIB: 'রাকিব',
+    RANA: 'রানা',
+    RASHED: 'রাশেদ',
+    RASHID: 'রশিদ',
+    RATAN: 'রতন',
+    RAYHAN: 'রায়হান',
+    REZA: 'রেজা',
+    REZAUL: 'রেজাউল',
+    RIAD: 'রিয়াদ',
+    RINA: 'রিনা',
+    RIPON: 'রিপন',
+    ROBIUL: 'রবিউল',
+    ROHIMA: 'রহিমা',
+    ROKEYA: 'রোকেয়া',
+    ROMAN: 'রোমান',
+    ROUSHAN: 'রওশন',
+    ROY: 'রায়',
+    RUBEL: 'রুবেল',
+    RUHUL: 'রুহুল',
+    RUMI: 'রুমি',
+    SABINA: 'সাবিনা',
+    SADDAM: 'সাদ্দাম',
+    SADIA: 'সাদিয়া',
+    SAFDAR: 'সফদর',
+    SAIFUL: 'সাইফুল',
+    SAJED: 'সাজেদ',
+    SAKIB: 'সাকিব',
+    SALAM: 'সালাম',
+    SALEHA: 'সালেহা',
+    SALMA: 'সালমা',
+    SAMAD: 'সামাদ',
+    SANJIDA: 'সানজিদা',
+    SARKAR: 'সরকার',
+    SARKER: 'সরকার',
+    SATTER: 'সাত্তার',
+    SATTAR: 'সাত্তার',
+    SELI: 'সেলী',
+    SELIM: 'সেলিম',
+    SEN: 'সেন',
+    SHAH: 'শাহ',
+    SHAHADAT: 'শাহাদাত',
+    SHAHID: 'শহীদ',
+    SHAHIDUL: 'শহীদুল',
+    SHAHIN: 'শাহীন',
+    SHAKIL: 'শাকিল',
+    SHAMIM: 'শামীম',
+    SHAMSUL: 'শামসুল',
+    SHARIF: 'শরিফ',
+    SHARMIN: 'শারমিন',
+    SHEFALI: 'শেফালী',
+    SHILPI: 'শিল্পী',
+    SHIRIN: 'শিরিন',
+    SHOHAG: 'সোহাগ',
+    SHUVO: 'শুভ',
+    SIDDIK: 'সিদ্দিক',
+    SIDDIQUE: 'সিদ্দিক',
+    SIRAJ: 'সিরাজ',
+    SIRAJUL: 'সিরাজুল',
+    SOHEL: 'সোহেল',
+    SOLAIMAN: 'সোলাইমান',
+    SONIA: 'সোনিয়া',
+    SUBHAN: 'সুবহান',
+    SUJON: 'সুজন',
+    SULTAN: 'সুলতান',
+    SULTANA: 'সুলতানা',
+    SUMI: 'সুমি',
+    SUMON: 'সুমন',
+    TAHER: 'তাহের',
+    TAJUL: 'তাজুল',
+    TALUKDER: 'তালুকদার',
+    TAMANNA: 'তামান্না',
+    TANVIR: 'তানভীর',
+    TARIQUL: 'তারিকুল',
+    TASLIMA: 'তাসলিমা',
+    TOFAZZAL: 'তোফাজ্জল',
+    TUHIN: 'তুহিন',
+    WAHED: 'ওয়াহেদ',
+    YASIN: 'ইয়াসিন',
+    YOUSUF: 'ইউসুফ',
+    ZAHID: 'জাহিদ',
+    ZAKARIA: 'জাকারিয়া',
+    ZAKIR: 'জাকির',
+    ZIA: 'জিয়া',
+  };
+})();
+
+const EN_CONSONANT_DIGRAPHS: Array<[string, string]> = [
+  ['chh', 'ছ'],
+  ['sh', 'শ'],
+  ['ch', 'চ'],
+  ['kh', 'খ'],
+  ['gh', 'ঘ'],
+  ['jh', 'ঝ'],
+  ['th', 'থ'],
+  ['dh', 'ধ'],
+  ['ph', 'ফ'],
+  ['bh', 'ভ'],
+  ['ng', 'ং'],
+  ['ny', 'ঞ'],
+  ['rh', 'ঢ়'],
+];
+
+const EN_CONSONANTS: Record<string, string> = {
+  b: 'ব',
+  c: 'ক',
+  d: 'দ',
+  f: 'ফ',
+  g: 'গ',
+  h: 'হ',
+  j: 'জ',
+  k: 'ক',
+  l: 'ল',
+  m: 'ম',
+  n: 'ন',
+  p: 'প',
+  q: 'ক',
+  r: 'র',
+  s: 'স',
+  t: 'ত',
+  v: 'ভ',
+  w: 'ও',
+  x: 'ক্স',
+  y: 'য়',
+  z: 'জ',
+};
+
+const EN_VOWEL_SEQUENCES: Array<{ pat: string; indep: string; matra: string }> = [
+  { pat: 'ee', indep: 'ঈ', matra: 'ী' },
+  { pat: 'oo', indep: 'উ', matra: 'ু' },
+  { pat: 'ou', indep: 'ঔ', matra: 'ৌ' },
+  { pat: 'ow', indep: 'ও', matra: 'ো' },
+  { pat: 'oi', indep: 'ঐ', matra: 'ৈ' },
+  { pat: 'ai', indep: 'আই', matra: 'াই' },
+  { pat: 'ay', indep: 'আয়', matra: 'ায়' },
+  { pat: 'ey', indep: 'এ', matra: 'ে' },
+  { pat: 'aa', indep: 'আ', matra: 'া' },
+  { pat: 'ia', indep: 'ইয়া', matra: 'িয়া' },
+  { pat: 'a', indep: 'আ', matra: 'া' },
+  { pat: 'e', indep: 'এ', matra: 'ে' },
+  { pat: 'i', indep: 'ই', matra: 'ি' },
+  { pat: 'o', indep: 'ও', matra: 'ো' },
+  { pat: 'u', indep: 'উ', matra: 'ু' },
+];
+
+function transliterateEnglishTokenPhonetic(rawToken: string): string {
+  const token = rawToken.toLowerCase().replace(/[^a-z]/g, '');
+  if (!token) return '';
+
+  let out = '';
+  let i = 0;
+  let lastWasConsonant = false;
+
+  while (i < token.length) {
+    const rest = token.slice(i);
+
+    // Check vowel sequences
+    const vowel = EN_VOWEL_SEQUENCES.find((v) => rest.startsWith(v.pat));
+    if (vowel) {
+      if (lastWasConsonant) {
+        // Inherent 'a' in medial position often needs no 'া' unless at end or doubled
+        if (vowel.pat === 'a' && i > 0 && i < token.length - 1) {
+          // Keep inherent vowel (no explicit matra) for natural Bangla name flow (e.g. Kamal -> কমল, Hasan -> হাসান handled by lexicon)
+        } else {
+          out += vowel.matra;
+        }
+      } else {
+        out += vowel.indep;
+      }
+      i += vowel.pat.length;
+      lastWasConsonant = false;
+      continue;
+    }
+
+    // Check consonant digraphs
+    const digraph = EN_CONSONANT_DIGRAPHS.find(([pat]) => rest.startsWith(pat));
+    if (digraph) {
+      out += digraph[1];
+      i += digraph[0].length;
+      lastWasConsonant = digraph[0] !== 'ng';
+      continue;
+    }
+
+    const ch = token[i];
+    // Handle double identical consonants (e.g., "ll", "mm", "nn") cleanly
+    if (token[i + 1] === ch && EN_CONSONANTS[ch]) {
+      const bn = EN_CONSONANTS[ch];
+      out += `${bn}্${bn}`;
+      i += 2;
+      lastWasConsonant = true;
+      continue;
+    }
+
+    if (EN_CONSONANTS[ch]) {
+      if (ch === 'y' && i === 0) {
+        out += 'ইয়';
+      } else {
+        out += EN_CONSONANTS[ch];
+      }
+      i += 1;
+      lastWasConsonant = true;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  return out;
+}
+
+/**
+ * Transliterates an English Bangladeshi name into natural Bangla script
+ * (used for English-only Birth Certificates when Bangla text is absent).
+ */
+export function transliterateEnglishNameToBangla(englishName: string): string {
+  const cleaned = (englishName || '')
+    .replace(
+      /^(?:Father's Name|Mother's Name|Father|Mother|Name)\s*[:\-]?\s*/i,
+      ''
+    )
+    .replace(/\s+/g, ' ')
+    .replace(/[.,;:\s]+$/g, '')
+    .trim();
+  if (!cleaned) return '';
+
+  return cleaned
+    .split(/\s+/)
+    .map((token) => {
+      const upper = token.toUpperCase();
+      const bare = upper.replace(/[.,;:]+$/g, '');
+      if (EN_TO_BN_LEXICON[upper]) return EN_TO_BN_LEXICON[upper];
+      if (EN_TO_BN_LEXICON[bare]) return EN_TO_BN_LEXICON[bare];
+      return transliterateEnglishTokenPhonetic(bare);
+    })
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+}
+
 /**
  * Computes age in full years from a DD/MM/YYYY date string.
  */

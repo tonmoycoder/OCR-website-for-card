@@ -28,7 +28,9 @@ import {
   toBanglaDigits,
   type BatchCardItem,
 } from '@/lib/batch-queue';
+import { detect48DigitMismatch } from '@/lib/bn-digit-guard';
 import {
+  apply48MismatchFix,
   normalizeExtractedData,
   type ExtractedPersonData,
 } from '@/lib/normalize-bd-doc';
@@ -36,6 +38,7 @@ import {
   computeAgeFromDob,
   transliterateBanglaNameToEnglish,
 } from '@/lib/transliterate';
+import type { ScanProviderPreference } from '@/lib/vision-engine';
 
 interface MemberResultBlockProps {
   card: BatchCardItem;
@@ -45,6 +48,10 @@ interface MemberResultBlockProps {
   onCropAndRescan: (cardId: string) => void;
   onDeepRescan: (cardId: string) => void;
   onRetryScan: (cardId: string) => void;
+  onRetryWithProvider?: (
+    cardId: string,
+    provider: ScanProviderPreference
+  ) => void;
   onDelete: (cardId: string) => void;
 }
 
@@ -88,6 +95,27 @@ const DOC_BADGE: Record<
   },
 };
 
+function formatProviderLabel(
+  providerUsed?: NonNullable<BatchCardItem['meta']>['providerUsed'],
+  fallbackUsed?: boolean
+): string {
+  const base =
+    providerUsed === 'sarvam'
+      ? 'Sarvam'
+      : providerUsed === 'gemini'
+        ? 'Gemini'
+        : providerUsed === 'cloud-vision'
+          ? 'Cloud Vision'
+          : providerUsed === 'openrouter'
+            ? 'OpenRouter'
+            : providerUsed === 'ocr-space'
+              ? 'OCR.space'
+              : providerUsed === 'fallback'
+                ? 'Fallback'
+                : 'Gemini';
+  return fallbackUsed ? `${base} (fallback)` : base;
+}
+
 export function MemberResultBlock({
   card,
   serialNumber,
@@ -96,6 +124,7 @@ export function MemberResultBlock({
   onCropAndRescan,
   onDeepRescan,
   onRetryScan,
+  onRetryWithProvider,
   onDelete,
 }: MemberResultBlockProps) {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -126,6 +155,31 @@ export function MemberResultBlock({
   // Error Card Block
   if (card.status === 'error') {
     const err = card.error;
+    const httpStatus = err?.httpStatus ?? err?.status;
+    const canRetryImage = Boolean(card.rawFileUrl || card.processedResult);
+    const debugLines: string[] = err
+      ? [
+          `code: ${err.code}`,
+          `httpStatus: ${httpStatus ?? 'n/a'}`,
+          ...(err.debugInfo
+            ? [
+                `providersTried: ${err.debugInfo.providersTried.join(', ') || 'none'}`,
+                `keysTried: ${err.debugInfo.keysTried.join(', ') || 'none'}`,
+                ...(err.debugInfo.errors.length > 0
+                  ? [
+                      'errors:',
+                      ...err.debugInfo.errors.map(
+                        (e, idx) =>
+                          `  ${idx + 1}. [${e.provider}${e.model ? `/${e.model}` : ''}${e.keyLabel ? ` ${e.keyLabel}` : ''}] status=${e.httpStatus ?? 'n/a'}${e.latencyMs !== undefined ? ` (${e.latencyMs}ms)` : ''}: ${e.detail}`
+                      ),
+                    ]
+                  : []),
+              ]
+            : []),
+          `detail: ${err.debug}`,
+        ]
+      : [];
+
     return (
       <article
         id={`member-${card.id}`}
@@ -154,6 +208,14 @@ export function MemberResultBlock({
                     {err.code}
                   </span>
                 )}
+                {httpStatus !== undefined && (
+                  <span
+                    data-testid="error-http-status"
+                    className="font-mono-code rounded bg-rose-200/70 px-1.5 py-0.5 text-[11px] font-bold text-rose-900 dark:bg-rose-900/60 dark:text-rose-200"
+                  >
+                    HTTP {httpStatus}
+                  </span>
+                )}
               </div>
               {card.fileName && (
                 <p className="truncate text-xs text-rose-800/80 dark:text-rose-200/80">
@@ -178,12 +240,46 @@ export function MemberResultBlock({
           <button
             type="button"
             onClick={() => onRetryScan(card.id)}
-            disabled={!card.rawFileUrl && !card.processedResult}
+            disabled={!canRetryImage}
             className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-rose-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-rose-700 disabled:opacity-50"
           >
             <RefreshCw className="h-4 w-4" aria-hidden="true" />
             আবার চেষ্টা করুন
           </button>
+
+          <button
+            type="button"
+            onClick={() => onDeepRescan(card.id)}
+            disabled={!canRetryImage}
+            className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-sky-300 bg-sky-50 px-3.5 text-xs font-semibold text-sky-900 transition-colors hover:bg-sky-100 disabled:opacity-50 dark:border-sky-800 dark:bg-sky-950/60 dark:text-sky-200 dark:hover:bg-sky-950"
+          >
+            <ScanSearch className="h-4 w-4" aria-hidden="true" />
+            গভীর স্ক্যান
+          </button>
+
+          {onRetryWithProvider && card.provider !== 'sarvam' && (
+            <button
+              type="button"
+              onClick={() => onRetryWithProvider(card.id, 'sarvam')}
+              disabled={!canRetryImage}
+              className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-900 transition-colors hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200 dark:hover:bg-emerald-950"
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              Sarvam দিয়ে স্ক্যান
+            </button>
+          )}
+
+          {onRetryWithProvider && card.provider !== 'gemini' && (
+            <button
+              type="button"
+              onClick={() => onRetryWithProvider(card.id, 'gemini')}
+              disabled={!canRetryImage}
+              className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-indigo-300 bg-indigo-50 px-3.5 text-xs font-semibold text-indigo-900 transition-colors hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200 dark:hover:bg-indigo-950"
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              Gemini দিয়ে স্ক্যান
+            </button>
+          )}
 
           {card.rawFileUrl && (
             <button
@@ -221,8 +317,11 @@ export function MemberResultBlock({
               )}
             </button>
             {showErrorDebug && (
-              <pre className="font-mono-code mt-1.5 whitespace-pre-wrap break-all rounded-lg border border-rose-200 bg-white/80 p-2.5 text-[11px] text-rose-950 dark:border-rose-900/60 dark:bg-slate-950/70 dark:text-rose-200">
-                {`code: ${err.code}\nstatus: ${err.status ?? 'n/a'}\ndetail: ${err.debug}`}
+              <pre
+                data-testid="error-debug-details"
+                className="font-mono-code mt-1.5 whitespace-pre-wrap break-all rounded-lg border border-rose-200 bg-white/80 p-2.5 text-[11px] text-rose-950 dark:border-rose-900/60 dark:bg-slate-950/70 dark:text-rose-200"
+              >
+                {debugLines.join('\n')}
               </pre>
             )}
           </div>
@@ -297,6 +396,15 @@ export function MemberResultBlock({
       ...data,
       [field]: nextValue,
     };
+    if (field === 'banglaName' && data.isBanglaNameGenerated) {
+      next.isBanglaNameGenerated = false;
+    }
+    if (field === 'fatherNameBangla' && data.isFatherBanglaGenerated) {
+      next.isFatherBanglaGenerated = false;
+    }
+    if (field === 'motherNameBangla' && data.isMotherBanglaGenerated) {
+      next.isMotherBanglaGenerated = false;
+    }
     if (field === 'englishName' && data.isEnglishNameGenerated) {
       next.isEnglishNameGenerated = false;
     }
@@ -306,17 +414,37 @@ export function MemberResultBlock({
     if (field === 'motherNameEnglish' && data.isMotherEnglishGenerated) {
       next.isMotherEnglishGenerated = false;
     }
-    if (
-      field === 'dob' &&
-      (data.documentType === 'BIRTH_CERT_DIGITAL' ||
-        data.documentType === 'BIRTH_CERT_OLD')
-    ) {
-      next.brcSegments = validateBirthRegNumber(
-        data.idNumber,
-        nextValue,
-        data.documentType,
-        data.unionName ?? ''
-      );
+    if (field === 'dob') {
+      if (
+        data.documentType === 'BIRTH_CERT_DIGITAL' ||
+        data.documentType === 'BIRTH_CERT_OLD'
+      ) {
+        next.brcSegments = validateBirthRegNumber(
+          data.idNumber,
+          nextValue,
+          data.documentType,
+          data.unionName ?? ''
+        );
+      }
+      const prev48Reason = data.digit48Check?.reason;
+      const next48Check = detect48DigitMismatch({
+        dob: nextValue,
+        dobInWords: data.dobInWords,
+        idNumber: data.idNumber,
+        documentType: data.documentType,
+      });
+      next.digit48Check = next48Check;
+      const filteredWarnings = prev48Reason
+        ? data.warnings.filter((w) => w !== prev48Reason)
+        : [...data.warnings];
+      if (
+        next48Check.hasMismatch &&
+        next48Check.reason &&
+        !filteredWarnings.includes(next48Check.reason)
+      ) {
+        filteredWarnings.push(next48Check.reason);
+      }
+      next.warnings = filteredWarnings;
     }
     onChangeData(card.id, next);
   }
@@ -372,6 +500,14 @@ export function MemberResultBlock({
 
   function handleApplyBegampurAssist() {
     const updated = applyBegampurManualAssist(data, {
+      padZero,
+      includeParentEnglish: showParentEnglish,
+    });
+    onChangeData(card.id, updated);
+  }
+
+  function handleApply48MismatchFix() {
+    const updated = apply48MismatchFix(data, {
       padZero,
       includeParentEnglish: showParentEnglish,
     });
@@ -472,6 +608,11 @@ export function MemberResultBlock({
           key: 'banglaName',
           label: 'নাম (বাংলা)',
           placeholder: 'বাংলা নাম লিখুন',
+          extra: data.isBanglaNameGenerated ? (
+            <span className="font-bangla inline-flex items-center rounded-full border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800 dark:border-sky-700/70 dark:bg-sky-950/60 dark:text-sky-300">
+              Auto Bangla
+            </span>
+          ) : null,
         },
         {
           key: 'englishName',
@@ -513,6 +654,11 @@ export function MemberResultBlock({
           key: 'fatherNameBangla',
           label: 'পিতার নাম (বাংলা)',
           placeholder: 'পিতার বাংলা নাম',
+          extra: data.isFatherBanglaGenerated ? (
+            <span className="font-bangla inline-flex items-center rounded-full border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800 dark:border-sky-700/70 dark:bg-sky-950/60 dark:text-sky-300">
+              Auto Bangla
+            </span>
+          ) : null,
         },
         ...(showParentEnglish
           ? [
@@ -558,6 +704,11 @@ export function MemberResultBlock({
           key: 'motherNameBangla',
           label: 'মাতার নাম (বাংলা)',
           placeholder: 'মাতার বাংলা নাম',
+          extra: data.isMotherBanglaGenerated ? (
+            <span className="font-bangla inline-flex items-center rounded-full border border-sky-300 bg-sky-50 px-2 py-0.5 text-[11px] font-medium text-sky-800 dark:border-sky-700/70 dark:bg-sky-950/60 dark:text-sky-300">
+              Auto Bangla
+            </span>
+          ) : null,
         },
         ...(showParentEnglish
           ? [
@@ -767,6 +918,7 @@ export function MemberResultBlock({
                 </span>
                 {card.meta && (
                   <span
+                    data-testid="card-provider-badge"
                     className={`font-mono-code inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${
                       card.meta.deepScan
                         ? 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300'
@@ -774,7 +926,11 @@ export function MemberResultBlock({
                     }`}
                   >
                     {(card.meta.elapsedMs / 1000).toFixed(1)}s •{' '}
-                    {card.meta.modelUsed || 'gemini'}
+                    {formatProviderLabel(
+                      card.meta.providerUsed,
+                      card.meta.fallbackUsed
+                    )}
+                    {card.meta.modelUsed ? ` • ${card.meta.modelUsed}` : ''}
                   </span>
                 )}
               </div>
@@ -831,33 +987,88 @@ export function MemberResultBlock({
         </div>
       </div>
 
-      {/* Validation Warnings */}
-      {data.warnings.length > 0 && !dismissedWarnings && (
+      {/* 4/8 Digit Mismatch Amber Alert + 1-Tap Fix */}
+      {data.digit48Check?.hasMismatch && (
         <div
           role="alert"
-          className="relative rounded-xl border border-amber-300 bg-amber-50 p-3.5 pr-11 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+          data-testid="digit48-mismatch-alert"
+          className="space-y-2 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-amber-950 dark:border-amber-700/70 dark:bg-amber-950/45 dark:text-amber-100"
         >
-          <button
-            type="button"
-            onClick={() => setDismissedWarnings(true)}
-            aria-label="সতর্কতা বন্ধ করুন"
-            className="absolute right-1.5 top-1.5 flex h-9 w-9 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-200/50 dark:text-amber-300 dark:hover:bg-amber-900/40"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
           <div className="flex items-start gap-2.5">
             <AlertTriangle
               className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
               aria-hidden="true"
             />
-            <ul className="font-bangla space-y-1 text-xs font-medium leading-relaxed">
-              {data.warnings.map((warn, idx) => (
-                <li key={idx}>{warn}</li>
-              ))}
-            </ul>
+            <div className="min-w-0 flex-1 space-y-1">
+              <p className="font-bangla text-xs font-semibold leading-relaxed">
+                {data.digit48Check.reason ||
+                  'জন্ম তারিখ বা নিবন্ধন নম্বরে ৪ এবং ৮ ডিজিটের অমিল পাওয়া গেছে।'}
+              </p>
+              {data.dobInWords && (
+                <p className="font-bangla text-[11px] text-amber-900/90 dark:text-amber-200/90">
+                  কথায় জন্ম তারিখ: <span className="font-semibold">{data.dobInWords}</span>
+                </p>
+              )}
+              {(data.digit48Check.suggestedDob ||
+                data.digit48Check.suggestedIdNumber) && (
+                <div className="font-mono-code flex flex-wrap gap-2 text-[11px] text-amber-900 dark:text-amber-200">
+                  {data.digit48Check.suggestedDob && (
+                    <span>DOB → {data.digit48Check.suggestedDob}</span>
+                  )}
+                  {data.digit48Check.suggestedIdNumber && (
+                    <span>ID → {data.digit48Check.suggestedIdNumber}</span>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
+          {(data.digit48Check.suggestedDob ||
+            data.digit48Check.suggestedIdNumber) && (
+            <button
+              type="button"
+              onClick={handleApply48MismatchFix}
+              className="font-bangla inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-amber-400 bg-amber-100 px-3.5 text-xs font-semibold text-amber-950 transition-colors hover:bg-amber-200 dark:border-amber-700 dark:bg-amber-900/60 dark:text-amber-100 dark:hover:bg-amber-900"
+            >
+              <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              ৪/৮ সংশোধন করুন
+            </button>
+          )}
         </div>
       )}
+
+      {/* Validation Warnings */}
+      {(() => {
+        const visibleWarnings = data.digit48Check?.hasMismatch
+          ? data.warnings.filter((w) => w !== data.digit48Check?.reason)
+          : data.warnings;
+        if (visibleWarnings.length === 0 || dismissedWarnings) return null;
+        return (
+          <div
+            role="alert"
+            className="relative rounded-xl border border-amber-300 bg-amber-50 p-3.5 pr-11 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+          >
+            <button
+              type="button"
+              onClick={() => setDismissedWarnings(true)}
+              aria-label="সতর্কতা বন্ধ করুন"
+              className="absolute right-1.5 top-1.5 flex h-9 w-9 items-center justify-center rounded-lg text-amber-700 hover:bg-amber-200/50 dark:text-amber-300 dark:hover:bg-amber-900/40"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400"
+                aria-hidden="true"
+              />
+              <ul className="font-bangla space-y-1 text-xs font-medium leading-relaxed">
+                {visibleWarnings.map((warn, idx) => (
+                  <li key={idx}>{warn}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 6 vs 8 Inline-Editable Fields */}
       <div className="space-y-4">

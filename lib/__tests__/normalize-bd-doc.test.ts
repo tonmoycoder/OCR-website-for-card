@@ -5,6 +5,7 @@ import {
   validateBirthRegNumber,
 } from '../bd-brc-validator';
 import {
+  apply48MismatchFix,
   cleanNameField,
   normalizeDob,
   normalizeExtractedData,
@@ -24,6 +25,7 @@ import {
   computeAgeFromDob,
   repairBrokenBanglaSpacing,
   transliterateBanglaNameToEnglish,
+  transliterateEnglishNameToBangla,
 } from '../transliterate';
 
 describe('toEnglishDigits', () => {
@@ -472,9 +474,93 @@ describe('v4.0 boxedDigitsSpaced reconciliation & compression config', () => {
     expect(res.warnings).not.toContain(UNCLEAR_BOXED_ID_WARNING);
   });
 
-  it('exports v4.0 compression config (1600px, 0.92 JPEG quality, 1.2MB soft cap)', () => {
-    expect(COMPRESS_CONFIG.maxDimension).toBe(1600);
+  it('exports v5.0 compression config (1800px, 0.92 JPEG quality, 1.2MB soft cap)', () => {
+    expect(COMPRESS_CONFIG.maxDimension).toBe(1800);
     expect(COMPRESS_CONFIG.jpegQuality).toBe(0.92);
     expect(COMPRESS_CONFIG.softMaxBytes).toBe(1200 * 1024);
+  });
+});
+
+describe('v5.0 bidirectional script generation & apply48MismatchFix', () => {
+  it('generates ALL CAPS English from BANGLA_ONLY and natural Bangla from ENGLISH_ONLY', () => {
+    expect(transliterateEnglishNameToBangla('MD KAMAL HOSSAIN')).toBe('মোঃ কামাল হোসেন');
+    expect(transliterateEnglishNameToBangla('MST FATEMA KHATUN')).toBe('মোছাঃ ফাতেমা খাতুন');
+
+    const banglaOnly = normalizeExtractedData({
+      documentType: 'BIRTH_CERT_OLD',
+      detectedScript: 'BANGLA_ONLY',
+      banglaName: 'মোঃ কামাল হোসেন',
+      englishName: '',
+      fatherNameBangla: 'মোঃ জামাল উদ্দীন',
+      fatherNameEnglish: '',
+      motherNameBangla: 'মোছাঃ ফাতেমা খাতুন',
+      motherNameEnglish: '',
+      dob: '21/06/2014',
+      idNumber: '20141812323132621',
+    });
+    expect(banglaOnly.isBanglaNameGenerated).toBe(false);
+    expect(banglaOnly.englishName).toBe('MD KAMAL HOSSAIN');
+    expect(banglaOnly.isEnglishNameGenerated).toBe(true);
+    expect(banglaOnly.fatherNameEnglish).toBe('MD JAMAL UDDIN');
+    expect(banglaOnly.isFatherEnglishGenerated).toBe(true);
+    expect(banglaOnly.motherNameEnglish).toBe('MST FATEMA KHATUN');
+    expect(banglaOnly.isMotherEnglishGenerated).toBe(true);
+
+    // ENGLISH_ONLY without Bangla text -> transliterateEnglishNameToBangla() fallback sets all 3 Bangla flags
+    const englishOnly = normalizeExtractedData(
+      {
+        documentType: 'BIRTH_CERT_DIGITAL',
+        detectedScript: 'ENGLISH_ONLY',
+        banglaName: '',
+        englishName: 'Md Kamal Hossain',
+        isEnglishNameGenerated: false,
+        fatherNameBangla: '',
+        fatherNameEnglish: 'Md Abdul Karim',
+        isFatherEnglishGenerated: false,
+        motherNameBangla: '',
+        motherNameEnglish: 'Mst Salma Begum',
+        isMotherEnglishGenerated: false,
+        dob: '21/06/2014',
+        idNumber: '20141812323132621',
+      },
+      { padZero: true, includeParentEnglish: true }
+    );
+    expect(englishOnly.englishName).toBe('MD KAMAL HOSSAIN');
+    expect(englishOnly.isEnglishNameGenerated).toBe(false);
+    expect(englishOnly.banglaName).toBe('মোঃ কামাল হোসেন');
+    expect(englishOnly.isBanglaNameGenerated).toBe(true);
+    expect(englishOnly.fatherNameBangla).toBe('মোঃ আব্দুল করিম');
+    expect(englishOnly.isFatherBanglaGenerated).toBe(true);
+    expect(englishOnly.motherNameBangla).toBe('মোছাঃ সালমা বেগম');
+    expect(englishOnly.isMotherBanglaGenerated).toBe(true);
+  });
+
+  it('apply48MismatchFix repairs dob and 17-digit idNumber without boxedDigitsSpaced overwriting the fix', () => {
+    const mismatched = normalizeExtractedData({
+      documentType: 'BIRTH_CERT_OLD',
+      unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
+      banglaName: 'মোঃ টেস্ট নাম',
+      englishName: 'MD TEST NAME',
+      isEnglishNameGenerated: false,
+      fatherNameBangla: 'মোঃ পিতা',
+      motherNameBangla: 'মোছাঃ মাতা',
+      dob: '21/06/2018',
+      dobInWords: 'একুশ জুন দুই হাজার চৌদ্দ',
+      boxedDigitsSpaced: '2 0 1 8 1 8 1 2 3 2 3 1 3 2 6 2 1',
+      idNumber: '20181812323132621',
+    });
+
+    expect(mismatched.digit48Check?.hasMismatch).toBe(true);
+    expect(mismatched.digit48Check?.field).toBe('both');
+    expect(mismatched.digit48Check?.suggestedDob).toBe('21/06/2014');
+    expect(mismatched.digit48Check?.suggestedIdNumber).toBe('20141812323132621');
+
+    const fixed = apply48MismatchFix(mismatched, { padZero: true, includeParentEnglish: false });
+    expect(fixed.dob).toBe('21/06/2014');
+    expect(fixed.idNumber).toBe('20141812323132621');
+    expect(fixed.boxedDigitsSpaced).toBeUndefined();
+    expect(fixed.digit48Check?.hasMismatch).toBe(false);
+    expect(fixed.brcSegments?.yearMatchesDob).toBe(true);
+    expect(fixed.warnings).toEqual([]);
   });
 });

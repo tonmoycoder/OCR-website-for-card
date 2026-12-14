@@ -1,3 +1,4 @@
+import { redactSecrets } from './api-keys';
 import {
   cleanNameField,
   normalizeDob,
@@ -129,22 +130,28 @@ export async function extractWithGoogleCloudVision(
   if (!visionKey) return null;
 
   const t0 = Date.now();
-  const res = await fetch(
-    `https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(visionKey)}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        requests: [
-          {
-            image: { content: base64Image },
-            features: [{ type: 'DOCUMENT_TEXT_DETECTION' }],
-            imageContext: { languageHints: ['bn', 'en'] },
-          },
-        ],
-      }),
-    }
-  );
+  let res: Response;
+  try {
+    res = await fetch(
+      `https://vision.googleapis.com/v1/images:annotate?key=${encodeURIComponent(visionKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          requests: [
+            {
+              image: { content: base64Image },
+              features: [{ type: 'DOCUMENT_TEXT_DETECTION' }],
+              imageContext: { languageHints: ['bn', 'en'] },
+            },
+          ],
+        }),
+      }
+    );
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(redactSecrets(rawMsg, visionKey));
+  }
 
   if (!res.ok) return null;
   const json = (await res.json()) as {

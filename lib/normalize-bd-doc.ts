@@ -4,28 +4,43 @@ import {
   type BrcSegmentCheck,
 } from './bd-brc-validator';
 import {
+  convertOriginalScriptDigits,
+  detect48DigitMismatch,
+  type Digit48MismatchCheck,
+} from './bn-digit-guard';
+import type { DetectedScript } from './gemini-schema';
+import {
   repairBrokenBanglaSpacing,
   transliterateBanglaNameToEnglish,
+  transliterateEnglishNameToBangla,
 } from './transliterate';
 
 export type DocumentType = 'NID' | 'BIRTH_CERT_DIGITAL' | 'BIRTH_CERT_OLD' | 'UNKNOWN';
 
 export interface ExtractedPersonData {
   documentType: DocumentType;
+  detectedScript?: DetectedScript;
   unionName?: string;
   banglaName: string;
+  isBanglaNameGenerated?: boolean;
   englishName: string;
   isEnglishNameGenerated: boolean;
   fatherNameBangla: string;
+  isFatherBanglaGenerated?: boolean;
   fatherNameEnglish: string;
   isFatherEnglishGenerated: boolean;
   motherNameBangla: string;
+  isMotherBanglaGenerated?: boolean;
   motherNameEnglish: string;
   isMotherEnglishGenerated: boolean;
   dob: string;
+  rawDobOriginalScript?: string;
+  dobInWords?: string;
   boxedDigitsSpaced?: string;
+  rawIdDigitsOriginalScript?: string;
   idNumber: string;
   brcSegments?: BrcSegmentCheck;
+  digit48Check?: Digit48MismatchCheck;
   warnings: string[];
 }
 
@@ -117,7 +132,7 @@ export function cleanNameField(input: string): string {
 }
 
 export function normalizeIdNumber(raw: string): string {
-  return toEnglishDigits(raw).replace(/[^0-9]/g, '');
+  return convertOriginalScriptDigits(raw);
 }
 
 const VALID_ID_LENGTHS: Record<DocumentType, readonly number[]> = {
@@ -220,34 +235,51 @@ const hasBanglaScript = (text: string) => /[\u0980-\u09FF]/.test(text);
 function resolveBilingualPair(
   rawBangla: string,
   rawEnglish: string,
-  rawGeneratedFlag?: boolean,
-  allowEnglish = true
-): { bangla: string; english: string; generated: boolean } {
+  rawEnglishGeneratedFlag?: boolean,
+  rawBanglaGeneratedFlag?: boolean,
+  allowEnglish = true,
+  detectedScript?: DetectedScript
+): {
+  bangla: string;
+  english: string;
+  englishGenerated: boolean;
+  banglaGenerated: boolean;
+} {
   const cleanedBn = repairBrokenBanglaSpacing(cleanNameField(rawBangla));
-  const cleanedEn = allowEnglish ? formatEnglishUpper(cleanNameField(rawEnglish)) : '';
+  let cleanedEnSource = formatEnglishUpper(cleanNameField(rawEnglish));
 
   let bangla = cleanedBn;
-  let english = cleanedEn;
-  let generated = allowEnglish ? Boolean(rawGeneratedFlag) : false;
+  let banglaGenerated = Boolean(rawBanglaGeneratedFlag);
 
   // If caller passed English inside bangla field by mistake
-  if (!english && bangla && !hasBanglaScript(bangla)) {
-    if (allowEnglish) {
-      english = formatEnglishUpper(bangla);
-      bangla = '';
-      generated = false;
-    } else {
-      bangla = '';
-    }
+  if (!cleanedEnSource && bangla && !hasBanglaScript(bangla)) {
+    cleanedEnSource = formatEnglishUpper(bangla);
+    bangla = '';
+    banglaGenerated = false;
   }
+
+  // Bidirectional: when Bangla is absent and English exists (e.g., English-only Birth Certificate)
+  if (!bangla && cleanedEnSource) {
+    bangla = transliterateEnglishNameToBangla(cleanedEnSource);
+    banglaGenerated = Boolean(bangla);
+  } else if (
+    rawBanglaGeneratedFlag === undefined &&
+    detectedScript === 'ENGLISH_ONLY' &&
+    bangla
+  ) {
+    banglaGenerated = true;
+  }
+
+  let english = allowEnglish ? cleanedEnSource : '';
+  let englishGenerated = allowEnglish ? Boolean(rawEnglishGeneratedFlag) : false;
 
   // Double-layer guarantee: auto-transliterate in ALL CAPS when allowed, Bangla exists, and English is empty
   if (allowEnglish && !english && bangla) {
     english = formatEnglishUpper(transliterateBanglaNameToEnglish(bangla));
-    generated = Boolean(english);
+    englishGenerated = Boolean(english);
   }
 
-  return { bangla, english, generated };
+  return { bangla, english, englishGenerated, banglaGenerated };
 }
 
 export function normalizeExtractedData(
@@ -270,22 +302,59 @@ export function normalizeExtractedData(
 
   const warnings: string[] = [];
   const documentType: DocumentType = raw.documentType ?? 'UNKNOWN';
+  const detectedScript: DetectedScript | undefined = raw.detectedScript;
+
   const rawUnion = (raw.unionName ?? '').replace(/\s+/g, ' ').trim();
   const unionName = PLACEHOLDER_RE.test(rawUnion) ? '' : rawUnion;
-  const dob = normalizeDob(
+
+  const rawDobOriginalTrimmed = (raw.rawDobOriginalScript ?? '').replace(/\s+/g, ' ').trim();
+  const rawDobOriginalScript = PLACEHOLDER_RE.test(rawDobOriginalTrimmed)
+    ? ''
+    : rawDobOriginalTrimmed;
+
+  const dobPrimary = normalizeDob(
     PLACEHOLDER_RE.test((raw.dob ?? '').trim()) ? '' : (raw.dob ?? ''),
     padZero
   );
+  const dobFallback = rawDobOriginalScript ? normalizeDob(rawDobOriginalScript, padZero) : '';
+  const dob = /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(dobPrimary)
+    ? dobPrimary
+    : /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(dobFallback)
+      ? dobFallback
+      : dobPrimary || dobFallback;
+
+  const dobInWordsTrimmed = (raw.dobInWords ?? '').replace(/\s+/g, ' ').trim();
+  const dobInWords = PLACEHOLDER_RE.test(dobInWordsTrimmed) ? '' : dobInWordsTrimmed;
 
   const rawId = PLACEHOLDER_RE.test((raw.idNumber ?? '').trim()) ? '' : (raw.idNumber ?? '');
+  const rawIdOrigTrimmed = (raw.rawIdDigitsOriginalScript ?? '').replace(/\s+/g, ' ').trim();
+  const rawIdDigitsOriginalScript = PLACEHOLDER_RE.test(rawIdOrigTrimmed)
+    ? ''
+    : rawIdOrigTrimmed;
+  const convertedOriginalId = rawIdDigitsOriginalScript
+    ? convertOriginalScriptDigits(rawIdDigitsOriginalScript)
+    : '';
+
   const rawBoxedTrimmed = (raw.boxedDigitsSpaced ?? '').trim();
   const cleanedBoxed = PLACEHOLDER_RE.test(rawBoxedTrimmed)
     ? ''
     : toEnglishDigits(rawBoxedTrimmed).replace(/\s+/g, ' ').trim();
 
   let idNumber = normalizeIdNumber(rawId);
+  const validLengths = VALID_ID_LENGTHS[documentType] ?? VALID_ID_LENGTHS.UNKNOWN;
+  if (
+    !skipBoxedReconcile &&
+    (!idNumber ||
+      (!validLengths.includes(idNumber.length) &&
+        validLengths.includes(convertedOriginalId.length)))
+  ) {
+    if (convertedOriginalId) {
+      idNumber = convertedOriginalId;
+    }
+  }
+
   if (!skipBoxedReconcile && cleanedBoxed) {
-    const reconciled = reconcileBoxedIdNumber(rawId, cleanedBoxed, documentType);
+    const reconciled = reconcileBoxedIdNumber(idNumber, cleanedBoxed, documentType);
     idNumber = reconciled.idNumber;
     warnings.push(...reconciled.warnings);
   }
@@ -305,6 +374,16 @@ export function normalizeExtractedData(
     warnings.push(...brcSegments.warnings);
   }
 
+  const digit48Check = detect48DigitMismatch({
+    dob,
+    dobInWords,
+    idNumber,
+    documentType,
+  });
+  if (digit48Check.hasMismatch && digit48Check.reason) {
+    warnings.push(digit48Check.reason);
+  }
+
   if (!/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(dob)) {
     warnings.push('জন্ম তারিখ সঠিকভাবে ফরম্যাট করা যায়নি—ম্যানুয়ালি দেখে নিন।');
   }
@@ -313,37 +392,93 @@ export function normalizeExtractedData(
     raw.banglaName ?? '',
     raw.englishName ?? '',
     raw.isEnglishNameGenerated,
-    true
+    raw.isBanglaNameGenerated,
+    true,
+    detectedScript
   );
   const father = resolveBilingualPair(
     raw.fatherNameBangla ?? raw.fatherName ?? '',
     raw.fatherNameEnglish ?? '',
     raw.isFatherEnglishGenerated,
-    includeParentEnglish
+    raw.isFatherBanglaGenerated,
+    includeParentEnglish,
+    detectedScript
   );
   const mother = resolveBilingualPair(
     raw.motherNameBangla ?? raw.motherName ?? '',
     raw.motherNameEnglish ?? '',
     raw.isMotherEnglishGenerated,
-    includeParentEnglish
+    raw.isMotherBanglaGenerated,
+    includeParentEnglish,
+    detectedScript
   );
 
   return {
     documentType,
+    ...(detectedScript ? { detectedScript } : {}),
     ...(unionName ? { unionName } : {}),
     banglaName: person.bangla,
+    isBanglaNameGenerated: person.banglaGenerated,
     englishName: person.english,
-    isEnglishNameGenerated: person.generated,
+    isEnglishNameGenerated: person.englishGenerated,
     fatherNameBangla: father.bangla,
+    isFatherBanglaGenerated: father.banglaGenerated,
     fatherNameEnglish: father.english,
-    isFatherEnglishGenerated: father.generated,
+    isFatherEnglishGenerated: father.englishGenerated,
     motherNameBangla: mother.bangla,
+    isMotherBanglaGenerated: mother.banglaGenerated,
     motherNameEnglish: mother.english,
-    isMotherEnglishGenerated: mother.generated,
+    isMotherEnglishGenerated: mother.englishGenerated,
     dob,
+    ...(rawDobOriginalScript ? { rawDobOriginalScript } : {}),
+    ...(dobInWords ? { dobInWords } : {}),
     ...(cleanedBoxed ? { boxedDigitsSpaced: cleanedBoxed } : {}),
+    ...(rawIdDigitsOriginalScript ? { rawIdDigitsOriginalScript } : {}),
     idNumber,
     ...(brcSegments ? { brcSegments } : {}),
+    ...(dobInWords || digit48Check.hasMismatch ? { digit48Check } : {}),
     warnings,
   };
+}
+
+/**
+ * Applies a 1-tap non-destructive repair for a detected 4/8 year mismatch (`digit48Check`).
+ * Clears `boxedDigitsSpaced` and skips boxed reconciliation so the repaired ID is never overwritten.
+ */
+export function apply48MismatchFix(
+  data: ExtractedPersonData,
+  options: NormalizeOptions = {}
+): ExtractedPersonData {
+  const check =
+    data.digit48Check ??
+    detect48DigitMismatch({
+      dob: data.dob,
+      dobInWords: data.dobInWords,
+      idNumber: data.idNumber,
+      documentType: data.documentType,
+    });
+
+  if (!check.hasMismatch) {
+    return data;
+  }
+
+  const nextDob = check.suggestedDob ?? data.dob;
+  const nextIdNumber = check.suggestedIdNumber ?? data.idNumber;
+
+  return normalizeExtractedData(
+    {
+      ...data,
+      dob: nextDob,
+      idNumber: nextIdNumber,
+      boxedDigitsSpaced: undefined,
+      rawIdDigitsOriginalScript: undefined,
+    },
+    {
+      padZero: options.padZero ?? true,
+      includeParentEnglish:
+        options.includeParentEnglish ??
+        Boolean(data.fatherNameEnglish || data.motherNameEnglish),
+      skipBoxedReconcile: true,
+    }
+  );
 }

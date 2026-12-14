@@ -5,6 +5,7 @@ import {
   toEnglishDigits,
   type ExtractedPersonData,
 } from './normalize-bd-doc';
+import type { ScanDebugInfo, ScanProviderPreference } from './vision-engine';
 
 export type BatchCardStatus =
   | 'queued'
@@ -15,17 +16,28 @@ export type BatchCardStatus =
 
 export interface ScanMeta {
   elapsedMs: number;
+  providerUsed?:
+    | 'gemini'
+    | 'sarvam'
+    | 'cloud-vision'
+    | 'openrouter'
+    | 'ocr-space'
+    | 'fallback';
   modelUsed?: string;
   keyIndexUsed?: number;
   deepScan?: boolean;
   includeParentEnglish?: boolean;
+  fallbackUsed?: boolean;
+  debugInfo?: ScanDebugInfo;
 }
 
 export interface ScanErrorState {
   code: string;
   status?: number;
+  httpStatus?: number;
   message: string;
   debug: string;
+  debugInfo?: ScanDebugInfo;
 }
 
 export interface BatchCardItem {
@@ -42,6 +54,7 @@ export interface BatchCardItem {
   rotation?: number;
   cropArea?: CropAreaPixels | null;
   includeParentEnglish: boolean; // Default: false
+  provider?: ScanProviderPreference; // Default: 'auto'
   status: BatchCardStatus;
   data?: ExtractedPersonData;
   meta?: ScanMeta;
@@ -287,6 +300,7 @@ interface PersistedBatchCard {
   rotation?: number;
   cropArea?: CropAreaPixels | null;
   includeParentEnglish: boolean;
+  provider?: ScanProviderPreference;
   status: 'done' | 'error';
   data?: ExtractedPersonData;
   meta?: ScanMeta;
@@ -321,6 +335,7 @@ function toPersistedRecord(
     ...(typeof card.rotation === 'number' ? { rotation: card.rotation } : {}),
     ...(card.cropArea !== undefined ? { cropArea: card.cropArea } : {}),
     includeParentEnglish: Boolean(card.includeParentEnglish),
+    ...(card.provider ? { provider: card.provider } : {}),
     status: card.status,
     ...(card.data ? { data: card.data } : {}),
     ...(card.meta ? { meta: card.meta } : {}),
@@ -419,6 +434,7 @@ export function loadBatchCards(padZero = true): BatchCardItem[] {
             : {}),
           ...(item.cropArea !== undefined ? { cropArea: item.cropArea } : {}),
           includeParentEnglish: Boolean(item.includeParentEnglish),
+          ...(item.provider ? { provider: item.provider } : {}),
           status: item.status,
           ...(normalizedData ? { data: normalizedData } : {}),
           ...(item.meta ? { meta: item.meta } : {}),

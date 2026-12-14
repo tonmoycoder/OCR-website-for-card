@@ -1,21 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MediaResolution, ThinkingLevel } from '@google/genai';
 
-const mockGenerateContent = vi.fn();
+const { mockExtractWithSarvamVision, mockStructureOcrTextWithSarvam } = vi.hoisted(() => ({
+  mockExtractWithSarvamVision: vi.fn(),
+  mockStructureOcrTextWithSarvam: vi.fn(),
+}));
 
-vi.mock('@google/genai', async () => {
-  const actual = await vi.importActual<typeof import('@google/genai')>('@google/genai');
-  class MockGoogleGenAI {
-    models = {
-      generateContent: mockGenerateContent,
-    };
-  }
+vi.mock('../sarvam-ocr', async () => {
+  const actual = await vi.importActual<typeof import('../sarvam-ocr')>('../sarvam-ocr');
   return {
     ...actual,
-    GoogleGenAI: MockGoogleGenAI,
+    extractWithSarvamVision: mockExtractWithSarvamVision,
+    structureOcrTextWithSarvam: mockStructureOcrTextWithSarvam,
   };
 });
 
+import { callGeminiNativeRest, collectGeminiApiKeys } from '../api-keys';
 import {
   buildGroundedPrompt,
   buildThinkingConfig,
@@ -24,6 +23,7 @@ import {
   CASCADE_DEADLINE_MS,
   classifyProviderError,
   clearProviderCooldowns,
+  collectGeminiKeys,
   DEEP_MODEL_CASCADE,
   extractBdDocumentWithAi,
   FAST_MODEL_CASCADE,
@@ -74,7 +74,55 @@ const BANNED_SAMPLE_NAMES = [
   'KHODEJA',
 ];
 
-describe('lib/gemini-schema.ts zero-hallucination prompt & dynamic schema', () => {
+function makeGeminiOkResponse(payloadObj: Record<string, unknown>) {
+  return new Response(
+    JSON.stringify({
+      candidates: [
+        {
+          content: {
+            parts: [{ text: JSON.stringify(payloadObj) }],
+          },
+        },
+      ],
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } }
+  );
+}
+
+function makeGeminiErrResponse(status: number, message: string) {
+  return new Response(
+    JSON.stringify({
+      error: { code: status, message },
+    }),
+    { status, headers: { 'Content-Type': 'application/json' } }
+  );
+}
+
+function extractModelFromUrl(url: string): string {
+  const m = url.match(/\/models\/([^:]+):generateContent/);
+  return m ? decodeURIComponent(m[1]) : '';
+}
+
+function extractHeaderKey(init?: RequestInit): string {
+  const headers = init?.headers as Record<string, string> | undefined;
+  return headers?.['x-goog-api-key'] ?? headers?.['X-Goog-Api-Key'] ?? '';
+}
+
+function clearEnvKeys() {
+  delete process.env.GEMINI_API_KEYS;
+  delete process.env.GEMINI_API_KEY;
+  for (let i = 1; i <= 10; i += 1) {
+    delete process.env[`GEMINI_API_KEY_${i}`];
+  }
+  delete process.env.SARVAM_API_KEY;
+  delete process.env.GOOGLE_CLOUD_VISION_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+  delete process.env.OCR_SPACE_API_KEY;
+  delete process.env.FALLBACK_API_BASE_URL;
+  delete process.env.FALLBACK_API_KEY;
+}
+
+describe('lib/gemini-schema.ts zero-hallucination prompt, dynamic schema & propertyOrdering', () => {
   it('contains zero hardcoded Bangladeshi personal names in prompts and schema', () => {
     const promptCompact = buildGroundedPrompt(false);
     const promptFull = buildGroundedPrompt(true);
@@ -89,14 +137,21 @@ describe('lib/gemini-schema.ts zero-hallucination prompt & dynamic schema', () =
       }
     }
 
-    // Structural labels and prefix mappings remain intact
     expect(promptCompact).toContain('Mother ("মাতা") is printed ABOVE Father ("পিতা")');
     expect(promptCompact).toContain('boxedDigitsSpaced');
+    expect(promptCompact).toContain('৪ is Bengali 4 and ৮ is Bengali 8');
     expect(promptFull).toContain('মোঃ->MD');
     expect(promptFull).toContain('ALL CAPS');
   });
 
-  it('includes boxedDigitsSpaced always and toggles parent English fields dynamically in properties and required', () => {
+  it('orders grounding fields strictly before final fields and toggles parent English fields dynamically', () => {
+    const groundingFields = [
+      'detectedScript',
+      'rawIdDigitsOriginalScript',
+      'rawDobOriginalScript',
+      'dobInWords',
+      'boxedDigitsSpaced',
+    ];
     const parentEnglishKeys = [
       'fatherNameEnglish',
       'isFatherEnglishGenerated',
@@ -105,292 +160,225 @@ describe('lib/gemini-schema.ts zero-hallucination prompt & dynamic schema', () =
     ];
 
     const compact = buildVisionSchema(false);
-    expect(compact.required).toContain('boxedDigitsSpaced');
-    expect(compact.properties).toHaveProperty('boxedDigitsSpaced');
+    expect(compact.propertyOrdering.slice(0, groundingFields.length)).toEqual(groundingFields);
+    expect(compact.propertyOrdering.indexOf('dobInWords')).toBeLessThan(
+      compact.propertyOrdering.indexOf('dob')
+    );
+    expect(compact.propertyOrdering.indexOf('rawIdDigitsOriginalScript')).toBeLessThan(
+      compact.propertyOrdering.indexOf('idNumber')
+    );
     for (const key of parentEnglishKeys) {
       expect(compact.required).not.toContain(key);
       expect(compact.properties).not.toHaveProperty(key);
+      expect(compact.propertyOrdering).not.toContain(key);
     }
 
     const full = buildVisionSchema(true);
-    expect(full.required).toContain('boxedDigitsSpaced');
-    expect(full.properties).toHaveProperty('boxedDigitsSpaced');
+    expect(full.propertyOrdering.slice(0, groundingFields.length)).toEqual(groundingFields);
     for (const key of parentEnglishKeys) {
       expect(full.required).toContain(key);
       expect(full.properties).toHaveProperty(key);
+      expect(full.propertyOrdering).toContain(key);
     }
   });
 });
 
-describe('lib/vision-engine.ts model cascades, thinking config, cooldowns, and JSON recovery', () => {
+describe('lib/api-keys.ts key collection & native REST transport', () => {
   beforeEach(() => {
-    mockGenerateContent.mockReset();
-    clearProviderCooldowns();
-    process.env.GEMINI_API_KEY = 'AQ.test-key-placeholder';
-    delete process.env.GEMINI_API_KEYS;
-    delete process.env.GOOGLE_CLOUD_VISION_API_KEY;
-    delete process.env.OPENROUTER_API_KEY;
-    delete process.env.OCR_SPACE_API_KEY;
-    delete process.env.FALLBACK_API_BASE_URL;
+    clearEnvKeys();
   });
 
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
-  it('uses thinkingBudget for gemini-2.5* and thinkingLevel for 3.x/4.x models', () => {
-    expect(buildThinkingConfig('gemini-2.5-flash', false)).toEqual({ thinkingBudget: 0 });
-    expect(buildThinkingConfig('gemini-2.5-flash', true)).toEqual({ thinkingBudget: 512 });
-    expect(buildThinkingConfig('gemini-2.5-flash-lite', false)).toEqual({ thinkingBudget: 0 });
-    expect(buildThinkingConfig('gemini-2.5-flash-lite', true)).toEqual({ thinkingBudget: 512 });
+  it('collectGeminiApiKeys (and collectGeminiKeys alias) reads and deduplicates GEMINI_API_KEYS, GEMINI_API_KEY, and GEMINI_API_KEY_1..10', () => {
+    process.env.GEMINI_API_KEYS = ' key-a , key-b , key-a ';
+    process.env.GEMINI_API_KEY = 'key-b';
+    process.env.GEMINI_API_KEY_1 = 'key-c';
+    process.env.GEMINI_API_KEY_2 = 'key-a';
+    process.env.GEMINI_API_KEY_10 = 'key-d';
+
+    expect(collectGeminiKeys).toBe(collectGeminiApiKeys);
+    expect(collectGeminiApiKeys()).toEqual(['key-a', 'key-b', 'key-c', 'key-d']);
+  });
+
+  it('callGeminiNativeRest sends x-goog-api-key header (never in URL) and aborts on timeout', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      expect(url).toBe(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent'
+      );
+      expect(url).not.toContain('AQ.secret-key-test');
+      expect(extractHeaderKey(init)).toBe('AQ.secret-key-test');
+      return makeGeminiOkResponse({ documentType: 'NID', idNumber: '3751281308' });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const res = await callGeminiNativeRest({
+      apiKey: 'AQ.secret-key-test',
+      model: 'gemini-3-flash-preview',
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      timeoutMs: 5_000,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe(200);
+    expect(JSON.parse(res.text)).toEqual({ documentType: 'NID', idNumber: '3751281308' });
+
+    // AbortController timeout path
+    vi.useFakeTimers();
+    const hangingFetch = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+          });
+        })
+    );
+    vi.stubGlobal('fetch', hangingFetch);
+
+    const timeoutPromise = callGeminiNativeRest({
+      apiKey: 'AQ.secret-key-test',
+      model: 'gemini-3-flash-preview',
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      timeoutMs: 1_000,
+    });
+    await vi.advanceTimersByTimeAsync(1_050);
+    const timeoutRes = await timeoutPromise;
+    expect(timeoutRes.ok).toBe(false);
+    expect(timeoutRes.status).toBe(408);
+    expect(timeoutRes.errorMessage).toContain('REQUEST_TIMEOUT_1000MS');
+    expect(timeoutRes.errorMessage).not.toContain('AQ.secret-key-test');
+  });
+});
+
+describe('lib/vision-engine.ts native REST cascades, cooldowns, Sarvam failover & JSON recovery', () => {
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    clearEnvKeys();
+    clearProviderCooldowns();
+    fetchMock.mockReset();
+    mockExtractWithSarvamVision.mockReset();
+    mockStructureOcrTextWithSarvam.mockReset();
+    vi.stubGlobal('fetch', fetchMock);
+    process.env.GEMINI_API_KEY = 'AQ.test-key-placeholder';
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('never disables thinkingBudget on gemini-2.5* (512/1024) and uses MEDIUM/HIGH on gemini-3*', () => {
+    expect(buildThinkingConfig('gemini-2.5-flash', false)).toEqual({ thinkingBudget: 512 });
+    expect(buildThinkingConfig('gemini-2.5-flash', true)).toEqual({ thinkingBudget: 1024 });
+    expect(buildThinkingConfig('gemini-2.5-pro', false)).toEqual({ thinkingBudget: 512 });
+    expect(buildThinkingConfig('gemini-2.5-pro', true)).toEqual({ thinkingBudget: 1024 });
 
     expect(buildThinkingConfig('gemini-3-flash-preview', false)).toEqual({
-      thinkingLevel: ThinkingLevel.LOW,
+      thinkingLevel: 'MEDIUM',
     });
     expect(buildThinkingConfig('gemini-3-flash-preview', true)).toEqual({
-      thinkingLevel: ThinkingLevel.MEDIUM,
-    });
-    expect(buildThinkingConfig('gemini-3.5-flash-lite', false)).toEqual({
-      thinkingLevel: ThinkingLevel.LOW,
-    });
-    expect(buildThinkingConfig('gemini-3.5-flash-lite', true)).toEqual({
-      thinkingLevel: ThinkingLevel.MEDIUM,
-    });
-    expect(buildThinkingConfig('gemini-4-hydrogen', false)).toEqual({
-      thinkingLevel: ThinkingLevel.LOW,
-    });
-    expect(buildThinkingConfig('gemini-4-hydrogen', true)).toEqual({
-      thinkingLevel: ThinkingLevel.MEDIUM,
+      thinkingLevel: 'HIGH',
     });
   });
 
-  it('passes temperature 0, high media resolution, dynamic maxOutputTokens, and thinkingConfig to Gemini', async () => {
-    mockGenerateContent.mockResolvedValue({
-      text: JSON.stringify({
+  it('defines exact FAST_MODEL_CASCADE and DEEP_MODEL_CASCADE', () => {
+    expect(FAST_MODEL_CASCADE).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-3-flash-preview',
+      'gemini-2.5-flash',
+    ]);
+    expect(DEEP_MODEL_CASCADE).toEqual([
+      'gemini-3-flash-preview',
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-pro',
+      'gemini-2.5-flash',
+    ]);
+  });
+
+  it('passes temperature 0, maxOutputTokens 4096, MEDIA_RESOLUTION_HIGH, and thinkingConfig to REST', async () => {
+    fetchMock.mockImplementation(async () =>
+      makeGeminiOkResponse({
+        detectedScript: 'BILINGUAL',
+        rawIdDigitsOriginalScript: '375 128 1308',
+        rawDobOriginalScript: '10 Jun 1971',
+        dobInWords: '',
+        boxedDigitsSpaced: '',
         documentType: 'NID',
         unionName: '',
         banglaName: 'মোঃ টেস্ট নাম',
         englishName: 'MD TEST NAME',
         isEnglishNameGenerated: false,
+        isBanglaNameGenerated: false,
         fatherNameBangla: 'মোঃ পিতার নাম',
-        fatherNameEnglish: 'MD FATHER NAME',
-        isFatherEnglishGenerated: false,
+        isFatherBanglaGenerated: false,
         motherNameBangla: 'মোছাঃ মাতার নাম',
-        motherNameEnglish: 'MST MOTHER NAME',
-        isMotherEnglishGenerated: false,
+        isMotherBanglaGenerated: false,
         dob: '10/06/1971',
-        boxedDigitsSpaced: '',
         idNumber: '3751281308',
-      }),
-    });
+      })
+    );
 
     await extractBdDocumentWithAi('AAAA', 'image/jpeg', {
       deepScan: false,
       includeParentEnglish: false,
     });
-    const compactCall = mockGenerateContent.mock.calls[0][0];
-    expect(compactCall.config.temperature).toBe(0);
-    expect(compactCall.config.maxOutputTokens).toBe(480);
-    expect(compactCall.config.mediaResolution).toBe(MediaResolution.MEDIA_RESOLUTION_HIGH);
-    expect(compactCall.config.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.LOW });
-    expect(compactCall.config.responseSchema.required).not.toContain('fatherNameEnglish');
+    const compactBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(compactBody.generationConfig.temperature).toBe(0);
+    expect(compactBody.generationConfig.maxOutputTokens).toBe(4096);
+    expect(compactBody.generationConfig.mediaResolution).toBe('MEDIA_RESOLUTION_HIGH');
+    expect(compactBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' });
+    expect(compactBody.generationConfig.responseSchema.required).not.toContain('fatherNameEnglish');
 
-    mockGenerateContent.mockClear();
+    fetchMock.mockClear();
     await extractBdDocumentWithAi('AAAA', 'image/jpeg', {
       deepScan: true,
       includeParentEnglish: true,
     });
-    const deepFullCall = mockGenerateContent.mock.calls[0][0];
-    expect(deepFullCall.config.maxOutputTokens).toBe(768);
-    expect(deepFullCall.config.thinkingConfig).toEqual({ thinkingLevel: ThinkingLevel.MEDIUM });
-    expect(deepFullCall.config.responseSchema.required).toContain('fatherNameEnglish');
+    const deepFullBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(deepFullBody.generationConfig.maxOutputTokens).toBe(4096);
+    expect(deepFullBody.generationConfig.mediaResolution).toBe('MEDIA_RESOLUTION_HIGH');
+    expect(deepFullBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+    expect(deepFullBody.generationConfig.responseSchema.required).toContain('fatherNameEnglish');
   });
 
-  it('defines fast and deep cascades with fallback coverage', () => {
-    expect(FAST_MODEL_CASCADE).toEqual([
-      'gemini-3-flash-preview',
-      'gemini-2.5-flash',
-      'gemini-2.5-flash-lite',
-      'gemini-3.5-flash-lite',
-      'gemini-4-hydrogen',
-    ]);
-    expect(DEEP_MODEL_CASCADE).toEqual([
-      'gemini-3-flash-preview',
-      'gemini-2.5-flash',
-      'gemini-4-hydrogen',
-      'gemini-3.5-flash-lite',
-      'gemini-2.5-flash-lite',
-    ]);
-  });
-
-  it('recovers boxedDigitsSpaced in parseGeminiJsonSafe and classifies 404 errors', () => {
+  it('recovers all 7 new grounding/Bangla-generated fields in parseGeminiJsonSafe even on truncated JSON', () => {
     const truncated =
-      '```json\n{"documentType":"BIRTH_CERT_OLD","banglaName":"মোঃ টেস্ট","dob":"23/01/2015","boxedDigitsSpaced":"2 0 1 5 1 8 1 2 3 2 3 1 0 2 7 8 5","idNumber":"2015181232310278';
+      '```json\n{"detectedScript":"ENGLISH_ONLY","rawIdDigitsOriginalScript":"২ ০ ১ ৪ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ২ ৬ ২ ১","rawDobOriginalScript":"২১ জুন ২০১৪","dobInWords":"একুশ জুন দুই হাজার চৌদ্দ","boxedDigitsSpaced":"2 0 1 4 1 8 1 2 3 2 3 1 3 2 6 2 1","documentType":"BIRTH_CERT_OLD","banglaName":"মোঃ টেস্ট","isBanglaNameGenerated":true,"isFatherBanglaGenerated":true,"isMotherBanglaGenerated":true,"dob":"21/06/2014","idNumber":"2014181232313262';
     const parsed = parseGeminiJsonSafe(truncated);
-    expect(parsed.boxedDigitsSpaced).toBe('2 0 1 5 1 8 1 2 3 2 3 1 0 2 7 8 5');
-    expect(parsed.idNumber).toBe('2015181232310278');
+    expect(parsed.detectedScript).toBe('ENGLISH_ONLY');
+    expect(parsed.rawIdDigitsOriginalScript).toBe('২ ০ ১ ৪ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ২ ৬ ২ ১');
+    expect(parsed.rawDobOriginalScript).toBe('২১ জুন ২০১৪');
+    expect(parsed.dobInWords).toBe('একুশ জুন দুই হাজার চৌদ্দ');
+    expect(parsed.boxedDigitsSpaced).toBe('2 0 1 4 1 8 1 2 3 2 3 1 3 2 6 2 1');
+    expect(parsed.isBanglaNameGenerated).toBe(true);
+    expect(parsed.isFatherBanglaGenerated).toBe(true);
+    expect(parsed.isMotherBanglaGenerated).toBe(true);
+    expect(parsed.idNumber).toBe('2014181232313262');
 
     const notFound = classifyProviderError({ status: 404, message: 'models/gemini-2.5-flash is not found' });
     expect(notFound.kind).toBe('not_found');
     expect(notFound.status).toBe(404);
   });
 
-  it('cools down 404 (key, model) pairs without consuming transient attempts and reaches gemini-3.5-flash-lite', async () => {
-    mockGenerateContent.mockImplementation(async ({ model }: { model: string }) => {
-      if (
-        model === 'gemini-3-flash-preview' ||
-        model === 'gemini-2.5-flash' ||
-        model === 'gemini-2.5-flash-lite'
-      ) {
-        const err = new Error(`Model ${model} not found`) as Error & { status: number };
-        err.status = 404;
-        throw err;
-      }
-      return {
-        text: JSON.stringify({
-          documentType: 'BIRTH_CERT_OLD',
-          unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
-          banglaName: 'মোঃ টেস্ট নাম',
-          englishName: '',
-          isEnglishNameGenerated: true,
-          fatherNameBangla: 'মোঃ পিতার নাম',
-          motherNameBangla: 'মোছাঃ মাতার নাম',
-          dob: '23/01/2015',
-          boxedDigitsSpaced: '2 0 1 5 1 8 1 2 3 2 3 1 0 2 7 8 5',
-          idNumber: '2015181232310278',
-        }),
-      };
-    });
-
-    const first = await extractBdDocumentWithAi('AAAA', 'image/jpeg', {
-      includeParentEnglish: false,
-    });
-    expect(first.meta.modelUsed).toBe('gemini-3.5-flash-lite');
-    expect(first.data.idNumber).toBe('20151812323102785');
-    expect(mockGenerateContent).toHaveBeenCalledTimes(4);
-
-    // Second scan skips the three 404 pairs in 0ms and calls gemini-3.5-flash-lite directly
-    mockGenerateContent.mockClear();
-    const second = await extractBdDocumentWithAi('AAAA', 'image/jpeg', {
-      includeParentEnglish: false,
-    });
-    expect(second.meta.modelUsed).toBe('gemini-3.5-flash-lite');
-    expect(mockGenerateContent).toHaveBeenCalledTimes(1);
-    expect(mockGenerateContent.mock.calls[0][0].model).toBe('gemini-3.5-flash-lite');
-  });
-
-  it('reaches gemini-4-hydrogen after 4 consecutive 404s and isolates 404 cooldowns per (key, model)', async () => {
-    // 4 consecutive 404s (> MAX_TRANSIENT_ATTEMPTS=3) still reach gemini-4-hydrogen
-    mockGenerateContent.mockImplementation(async ({ model }: { model: string }) => {
-      if (model !== 'gemini-4-hydrogen') {
-        throw Object.assign(new Error(`Model ${model} not found`), { status: 404 });
-      }
-      return {
-        text: JSON.stringify({
-          documentType: 'NID',
-          banglaName: 'মোঃ টেস্ট নাম',
-          englishName: 'MD TEST NAME',
-          isEnglishNameGenerated: false,
-          fatherNameBangla: 'মোঃ পিতার নাম',
-          motherNameBangla: 'মোছাঃ মাতার নাম',
-          dob: '10/06/1971',
-          boxedDigitsSpaced: '',
-          idNumber: '3751281308',
-        }),
-      };
-    });
-
-    const reachedHydrogen = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
-    expect(reachedHydrogen.meta.modelUsed).toBe('gemini-4-hydrogen');
-    expect(mockGenerateContent).toHaveBeenCalledTimes(5);
-
-    // Per (key, model) isolation: key:0 404 cooldown does NOT block key:1 from using gemini-3-flash-preview
-    clearProviderCooldowns();
-    process.env.GEMINI_API_KEYS = 'AQ.key-one,AIzaKey-two';
+  it('rotates key#1 -> key#2 on 429 across all models without aborting at MAX_TRANSIENT_ATTEMPTS and enforces 45s/5m cooldowns', async () => {
+    process.env.GEMINI_API_KEYS = 'AQ.key-one,AQ.key-two';
     delete process.env.GEMINI_API_KEY;
-    mockGenerateContent.mockReset();
 
-    let calls = 0;
-    mockGenerateContent.mockImplementation(async ({ model }: { model: string }) => {
-      calls += 1;
-      if (calls <= 5) {
-        throw Object.assign(new Error(`404 for key1 ${model}`), { status: 404 });
+    // Key#1 hits 429 on gemini-3.5-flash-lite -> rotates immediately to key#2 on top model
+    fetchMock.mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const apiKey = extractHeaderKey(init);
+      if (apiKey === 'AQ.key-one') {
+        return makeGeminiErrResponse(429, 'RESOURCE_EXHAUSTED: Quota exceeded');
       }
-      return {
-        text: JSON.stringify({
-          documentType: 'NID',
-          banglaName: 'মোঃ টেস্ট নাম',
-          englishName: 'MD TEST NAME',
-          isEnglishNameGenerated: false,
-          fatherNameBangla: 'মোঃ পিতার নাম',
-          motherNameBangla: 'মোছাঃ মাতার নাম',
-          dob: '10/06/1971',
-          boxedDigitsSpaced: '',
-          idNumber: '3751281308',
-        }),
-      };
-    });
-
-    const keyTwoResult = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
-    expect(keyTwoResult.meta.keyIndexUsed).toBe(2);
-    expect(keyTwoResult.meta.modelUsed).toBe('gemini-3-flash-preview');
-  });
-
-  it('handles 429 quota cooldowns and 401 auth key cooldowns cleanly', async () => {
-    // 401 on key1 cools down key:0 (without consuming MAX_TRANSIENT_ATTEMPTS) and advances to key2
-    process.env.GEMINI_API_KEYS = 'AQ.bad-key,AQ.good-key';
-    delete process.env.GEMINI_API_KEY;
-    let firstKeyRejected = false;
-    mockGenerateContent.mockImplementation(async () => {
-      if (!firstKeyRejected) {
-        firstKeyRejected = true;
-        throw Object.assign(new Error('API_KEY_INVALID'), { status: 401 });
-      }
-      return {
-        text: JSON.stringify({
-          documentType: 'NID',
-          banglaName: 'মোঃ টেস্ট নাম',
-          englishName: 'MD TEST NAME',
-          isEnglishNameGenerated: false,
-          fatherNameBangla: 'মোঃ পিতার নাম',
-          motherNameBangla: 'মোছাঃ মাতার নাম',
-          dob: '10/06/1971',
-          boxedDigitsSpaced: '',
-          idNumber: '3751281308',
-        }),
-      };
-    });
-
-    const authFallback = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
-    expect(authFallback.meta.keyIndexUsed).toBe(2);
-    expect(mockGenerateContent).toHaveBeenCalledTimes(2);
-
-    // Next call skips cooled-down key:0 immediately
-    mockGenerateContent.mockClear();
-    const cachedKeySkip = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
-    expect(cachedKeySkip.meta.keyIndexUsed).toBe(2);
-    expect(mockGenerateContent).toHaveBeenCalledTimes(1);
-
-    // 429 cools down key:model and stops after MAX_TRANSIENT_ATTEMPTS (3) with QUOTA_EXCEEDED
-    clearProviderCooldowns();
-    delete process.env.GEMINI_API_KEYS;
-    process.env.GEMINI_API_KEY = 'AQ.quota-key';
-    mockGenerateContent.mockReset();
-    mockGenerateContent.mockRejectedValue(
-      Object.assign(new Error('RESOURCE_EXHAUSTED: Quota exceeded'), { status: 429 })
-    );
-
-    await expect(extractBdDocumentWithAi('AAAA', 'image/jpeg')).rejects.toMatchObject({
-      code: 'QUOTA_EXCEEDED',
-      statusCode: 429,
-    });
-    expect(mockGenerateContent).toHaveBeenCalledTimes(3);
-
-    // Immediate next scan skips the 3 cooled-down models and tries the 4th model
-    mockGenerateContent.mockClear();
-    mockGenerateContent.mockResolvedValue({
-      text: JSON.stringify({
+      return makeGeminiOkResponse({
         documentType: 'NID',
         banglaName: 'মোঃ টেস্ট নাম',
         englishName: 'MD TEST NAME',
@@ -398,13 +386,169 @@ describe('lib/vision-engine.ts model cascades, thinking config, cooldowns, and J
         fatherNameBangla: 'মোঃ পিতার নাম',
         motherNameBangla: 'মোছাঃ মাতার নাম',
         dob: '10/06/1971',
-        boxedDigitsSpaced: '',
         idNumber: '3751281308',
-      }),
+      });
     });
-    const afterQuotaCooldown = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
-    expect(afterQuotaCooldown.meta.modelUsed).toBe('gemini-3.5-flash-lite');
-    expect(mockGenerateContent).toHaveBeenCalledTimes(1);
+
+    const rotated = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
+    expect(rotated.meta.providerUsed).toBe('gemini');
+    expect(rotated.meta.keyIndexUsed).toBe(2);
+    expect(rotated.meta.modelUsed).toBe('gemini-3.5-flash-lite');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 45s cooldown: immediate follow-up skips key#1 on gemini-3-flash-preview; after 45s it retries key#1
+    vi.useFakeTimers({ now: 2_000_000 });
+    clearProviderCooldowns();
+    fetchMock.mockReset();
+
+    let blockKey1 = true;
+    fetchMock.mockImplementation(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const apiKey = extractHeaderKey(init);
+      if (apiKey === 'AQ.key-one' && blockKey1) {
+        return makeGeminiErrResponse(429, 'RESOURCE_EXHAUSTED');
+      }
+      return makeGeminiOkResponse({
+        documentType: 'NID',
+        banglaName: 'মোঃ টেস্ট নাম',
+        englishName: 'MD TEST NAME',
+        isEnglishNameGenerated: false,
+        fatherNameBangla: 'মোঃ পিতার নাম',
+        motherNameBangla: 'মোছাঃ মাতার নাম',
+        dob: '10/06/1971',
+        idNumber: '3751281308',
+      });
+    });
+
+    const first429 = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
+    expect(first429.meta.keyIndexUsed).toBe(2);
+
+    blockKey1 = false;
+    fetchMock.mockClear();
+    // At +30s (< 45s cooldown), key#1 is still cooling down on gemini-3-flash-preview -> uses key#2 directly
+    vi.advanceTimersByTime(30_000);
+    const duringCooldown = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
+    expect(duringCooldown.meta.keyIndexUsed).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // At +46s total (> 45s cooldown), key#1 is eligible again
+    vi.advanceTimersByTime(16_000);
+    fetchMock.mockClear();
+    const afterCooldown = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
+    expect(afterCooldown.meta.keyIndexUsed).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 401 cools down key#1 for 5 minutes and rotates to key#2; 400 fast-fails (key, model) without consuming transientAttempts
+    vi.useRealTimers();
+    clearProviderCooldowns();
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const apiKey = extractHeaderKey(init);
+      const model = extractModelFromUrl(String(url));
+      if (apiKey === 'AQ.key-one') {
+        return makeGeminiErrResponse(401, 'API_KEY_INVALID');
+      }
+      if (model !== 'gemini-2.5-flash') {
+        return makeGeminiErrResponse(400, 'INVALID_ARGUMENT');
+      }
+      return makeGeminiOkResponse({
+        documentType: 'NID',
+        banglaName: 'মোঃ টেস্ট নাম',
+        englishName: 'MD TEST NAME',
+        isEnglishNameGenerated: false,
+        fatherNameBangla: 'মোঃ পিতার নাম',
+        motherNameBangla: 'মোছাঃ মাতার নাম',
+        dob: '10/06/1971',
+        idNumber: '3751281308',
+      });
+    });
+
+    const authAnd400 = await extractBdDocumentWithAi('AAAA', 'image/jpeg');
+    expect(authAnd400.meta.keyIndexUsed).toBe(2);
+    expect(authAnd400.meta.modelUsed).toBe('gemini-2.5-flash');
+  });
+
+  it('automatically fails over to lib/sarvam-ocr.ts when all Gemini keys hit 429 without offline error', async () => {
+    process.env.GEMINI_API_KEYS = 'AQ.key-one,AQ.key-two';
+    delete process.env.GEMINI_API_KEY;
+    process.env.SARVAM_API_KEY = 'sk_test_sarvam_placeholder';
+
+    fetchMock.mockImplementation(async () =>
+      makeGeminiErrResponse(429, 'RESOURCE_EXHAUSTED: Quota exceeded')
+    );
+
+    mockExtractWithSarvamVision.mockResolvedValue({
+      rawText: '{"banglaName":"মোঃ কামাল হোসেন"}',
+      modelUsed: 'glm5.3-flash',
+      latencyMs: 320,
+      mode: 'vision-chat',
+      extracted: {
+        detectedScript: 'BANGLA_ONLY',
+        rawIdDigitsOriginalScript: '২ ০ ১ ৪ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ২ ৬ ২ ১',
+        rawDobOriginalScript: '২১/০৬/২০১৪',
+        dobInWords: 'একুশ জুন দুই হাজার চৌদ্দ',
+        boxedDigitsSpaced: '',
+        documentType: 'BIRTH_CERT_OLD',
+        unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
+        banglaName: 'মোঃ কামাল হোসেন',
+        englishName: 'MD KAMAL HOSSAIN',
+        isEnglishNameGenerated: true,
+        isBanglaNameGenerated: false,
+        fatherNameBangla: 'মোঃ জামাল উদ্দীন',
+        isFatherBanglaGenerated: false,
+        fatherNameEnglish: '',
+        isFatherEnglishGenerated: false,
+        motherNameBangla: 'মোছাঃ ফাতেমা খাতুন',
+        isMotherBanglaGenerated: false,
+        motherNameEnglish: '',
+        isMotherEnglishGenerated: false,
+        dob: '21/06/2014',
+        idNumber: '20141812323132621',
+      },
+    });
+
+    const result = await extractBdDocumentWithAi('AAAA', 'image/jpeg', { provider: 'auto' });
+
+    // 3 models x 2 keys = 6 Gemini attempts before Sarvam failover
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(mockExtractWithSarvamVision).toHaveBeenCalledTimes(1);
+    expect(result.meta.providerUsed).toBe('sarvam');
+    expect(result.meta.modelUsed).toBe('glm5.3-flash');
+    expect(result.meta.fallbackUsed).toBe(true);
+    expect(result.meta.debugInfo?.providersTried).toEqual(['gemini', 'sarvam']);
+    expect(result.meta.debugInfo?.keysTried).toEqual(['key#1', 'key#2']);
+    expect(result.meta.debugInfo?.errors).toHaveLength(6);
+    expect(result.data.banglaName).toBe('মোঃ কামাল হোসেন');
+    expect(result.data.idNumber).toBe('20141812323132621');
+
+    // provider: 'gemini' must NOT fail over to Sarvam
+    clearProviderCooldowns();
+    mockExtractWithSarvamVision.mockClear();
+    await expect(
+      extractBdDocumentWithAi('AAAA', 'image/jpeg', { provider: 'gemini' })
+    ).rejects.toMatchObject({
+      code: 'QUOTA_EXCEEDED',
+      statusCode: 429,
+    });
+    expect(mockExtractWithSarvamVision).not.toHaveBeenCalled();
+  });
+
+  it('handles provider: "sarvam" missing key (500 MISSING_KEY) and never mentions offline OCR in errors', async () => {
+    delete process.env.SARVAM_API_KEY;
+    await expect(
+      extractBdDocumentWithAi('AAAA', 'image/jpeg', { provider: 'sarvam' })
+    ).rejects.toMatchObject({
+      code: 'MISSING_KEY',
+      statusCode: 500,
+    });
+
+    fetchMock.mockImplementation(async () => makeGeminiErrResponse(401, 'API_KEY_INVALID'));
+    try {
+      await extractBdDocumentWithAi('AAAA', 'image/jpeg');
+      throw new Error('Expected rejection');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).not.toMatch(/অফলাইন|offline|tesseract/i);
+    }
   });
 
   it('enforces CASCADE_DEADLINE_MS clamping and stops when remaining budget < 2500ms', async () => {
@@ -413,35 +557,15 @@ describe('lib/vision-engine.ts model cascades, thinking config, cooldowns, and J
     let now = 1_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => now);
 
-    // Simulate first attempt consuming 20,000ms (leaving 2,000ms < 2,500ms budget)
-    mockGenerateContent.mockImplementationOnce(async () => {
+    fetchMock.mockImplementationOnce(async () => {
       now += 20_000;
-      throw Object.assign(new Error('503 Service Unavailable'), { status: 503 });
+      return makeGeminiErrResponse(503, '503 Service Unavailable');
     });
 
     await expect(extractBdDocumentWithAi('AAAA', 'image/jpeg')).rejects.toMatchObject({
       code: 'UPSTREAM_BUSY',
       statusCode: 502,
     });
-    // Must stop immediately after 1st attempt because remainingMs (2000ms) < MIN_REMAINING_BUDGET_MS (2500ms)
-    expect(mockGenerateContent).toHaveBeenCalledTimes(1);
-  });
-
-  it('never mentions removed offline OCR in Bangla error messages', async () => {
-    mockGenerateContent.mockRejectedValue(
-      Object.assign(new Error('API_KEY_INVALID'), { status: 401 })
-    );
-
-    await expect(extractBdDocumentWithAi('AAAA', 'image/jpeg')).rejects.toMatchObject({
-      code: 'INVALID_KEY',
-      statusCode: 401,
-    });
-
-    try {
-      await extractBdDocumentWithAi('AAAA', 'image/jpeg');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      expect(msg).not.toMatch(/অফলাইন|offline|tesseract/i);
-    }
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -12,6 +12,7 @@ import { useTheme } from 'next-themes';
 import {
   Check,
   Copy,
+  Cpu,
   History,
   ImagePlus,
   Moon,
@@ -53,6 +54,10 @@ import {
   normalizeExtractedData,
   type ExtractedPersonData,
 } from '@/lib/normalize-bd-doc';
+import type {
+  ScanDebugInfo,
+  ScanProviderPreference,
+} from '@/lib/vision-engine';
 
 const EMPTY_HISTORY: ScanHistoryItem[] = [];
 
@@ -116,6 +121,18 @@ interface CropModalTarget {
   initialRotation: number;
 }
 
+interface ScanApiPayload {
+  ok?: boolean;
+  code?: string;
+  httpStatus?: number;
+  data?: ExtractedPersonData;
+  meta?: ScanMeta;
+  modelUsed?: string;
+  error?: string;
+  debug?: string;
+  debugInfo?: ScanDebugInfo;
+}
+
 export default function HomePage() {
   const { resolvedTheme, setTheme } = useTheme();
   const mounted = useSyncExternalStore(
@@ -132,6 +149,7 @@ export default function HomePage() {
   const [pinRequired, setPinRequired] = useState(false);
   const [pinUnlocked, setPinUnlocked] = useState(true);
   const [padZero, setPadZero] = useState(true);
+  const [provider, setProvider] = useState<ScanProviderPreference>('auto');
 
   const [cards, setCards] = useState<BatchCardItem[]>([]);
   const [batchCopied, setBatchCopied] = useState(false);
@@ -201,6 +219,7 @@ export default function HomePage() {
       options?: {
         deepScan?: boolean;
         processedOverride?: ProcessedImageResult;
+        providerOverride?: ScanProviderPreference;
       }
     ) => {
       const isActiveCard = () =>
@@ -210,6 +229,8 @@ export default function HomePage() {
       if (!isActiveCard()) return;
 
       const deepScan = options?.deepScan ?? false;
+      const activeProvider: ScanProviderPreference =
+        options?.providerOverride ?? provider;
       const tClient0 = performance.now();
 
       try {
@@ -280,6 +301,7 @@ export default function HomePage() {
             }
             return {
               ...c,
+              provider: activeProvider,
               status: 'scanning',
               processedResult: processed,
               previewUrl: processed.previewUrl,
@@ -292,6 +314,26 @@ export default function HomePage() {
           })
         );
 
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setCards((prev) =>
+            prev.map((c) =>
+              c.id === cardSnapshot.id
+                ? {
+                    ...c,
+                    provider: activeProvider,
+                    status: 'error',
+                    error: {
+                      code: 'OFFLINE',
+                      message: 'অফলাইন / ইন্টারনেট সংযোগ নেই',
+                      debug: 'navigator.onLine === false before /api/scan',
+                    },
+                  }
+                : c
+            )
+          );
+          return;
+        }
+
         const prevController = abortControllersRef.current.get(cardSnapshot.id);
         prevController?.abort();
 
@@ -303,6 +345,7 @@ export default function HomePage() {
         formData.append('padZero', String(padZero));
         formData.append('deepMode', String(deepScan));
         formData.append('deepScan', String(deepScan));
+        formData.append('provider', activeProvider);
         formData.append(
           'includeParentEnglish',
           String(cardSnapshot.includeParentEnglish)
@@ -316,19 +359,22 @@ export default function HomePage() {
 
         if (!isActiveCard()) return;
 
-        const payload = (await res.json()) as {
-          ok?: boolean;
-          code?: string;
-          data?: ExtractedPersonData;
-          meta?: ScanMeta;
-          modelUsed?: string;
-          error?: string;
-          debug?: string;
-        };
-
+        const rawText = await res.text();
         if (!isActiveCard()) return;
 
-        if (res.status === 401 && payload.code === 'UNAUTHORIZED') {
+        let payload: ScanApiPayload | null = null;
+        let jsonParseErr = '';
+
+        if (rawText.trim()) {
+          try {
+            payload = JSON.parse(rawText) as ScanApiPayload;
+          } catch (parseErr) {
+            jsonParseErr =
+              parseErr instanceof Error ? parseErr.message : 'Invalid JSON';
+          }
+        }
+
+        if (res.status === 401 && payload?.code === 'UNAUTHORIZED') {
           setPinRequired(true);
           setPinUnlocked(false);
           setCards((prev) =>
@@ -339,19 +385,29 @@ export default function HomePage() {
           return;
         }
 
-        if (!res.ok || payload.ok === false || !payload.data) {
+        if (!res.ok || !payload || payload.ok === false || !payload.data) {
+          const httpStatus = payload?.httpStatus ?? res.status;
+          const fallbackErrorMsg = `সার্ভার থেকে অপ্রত্যাশিত উত্তর পাওয়া গেছে (HTTP ${httpStatus})`;
+          const fallbackDebug = jsonParseErr
+            ? `Non-JSON response (${jsonParseErr}): ${rawText.slice(0, 180)}`
+            : `HTTP ${httpStatus}`;
+
           setCards((prev) =>
             prev.map((c) =>
               c.id === cardSnapshot.id
                 ? {
                     ...c,
+                    provider: activeProvider,
                     status: 'error',
                     error: {
-                      code: payload.code || `HTTP_${res.status}`,
+                      code: payload?.code || `HTTP_${httpStatus}`,
                       status: res.status,
-                      message:
-                        payload.error || 'ডকুমেন্টটি স্ক্যান করা যায়নি।',
-                      debug: payload.debug || `HTTP ${res.status}`,
+                      httpStatus,
+                      message: payload?.error || fallbackErrorMsg,
+                      debug: payload?.debug || fallbackDebug,
+                      ...(payload?.debugInfo
+                        ? { debugInfo: payload.debugInfo }
+                        : {}),
                     },
                   }
                 : c
@@ -364,6 +420,7 @@ export default function HomePage() {
         const finalData = payload.data;
         const finalMeta: ScanMeta = payload.meta ?? {
           elapsedMs: totalClientMs,
+          providerUsed: activeProvider === 'sarvam' ? 'sarvam' : 'gemini',
           modelUsed: payload.modelUsed,
           deepScan,
           includeParentEnglish: cardSnapshot.includeParentEnglish,
@@ -374,6 +431,7 @@ export default function HomePage() {
             c.id === cardSnapshot.id
               ? {
                   ...c,
+                  provider: activeProvider,
                   status: 'done',
                   data: finalData,
                   meta: finalMeta,
@@ -394,19 +452,32 @@ export default function HomePage() {
         }
         if (!isActiveCard()) return;
 
+        const isOffline =
+          typeof navigator !== 'undefined' && navigator.onLine === false;
+
         setCards((prev) =>
           prev.map((c) =>
             c.id === cardSnapshot.id
               ? {
                   ...c,
+                  provider: activeProvider,
                   status: 'error',
-                  error: {
-                    code: 'NETWORK_ERROR',
-                    message:
-                      'সার্ভারের সাথে সংযোগ ব্যর্থ হয়েছে। ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
-                    debug:
-                      err instanceof Error ? err.message : 'Fetch failed',
-                  },
+                  error: isOffline
+                    ? {
+                        code: 'OFFLINE',
+                        message: 'অফলাইন / ইন্টারনেট সংযোগ নেই',
+                        debug:
+                          err instanceof Error
+                            ? `navigator.onLine === false: ${err.message}`
+                            : 'navigator.onLine === false',
+                      }
+                    : {
+                        code: 'NETWORK_ERROR',
+                        message:
+                          'সার্ভার থেকে উত্তর পাওয়া যায়নি বা সংযোগ বিচ্ছিন্ন হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন অথবা অন্য প্রোভাইডার দিয়ে স্ক্যান করুন।',
+                        debug:
+                          err instanceof Error ? err.message : 'Fetch failed',
+                      },
                 }
               : c
           )
@@ -415,7 +486,7 @@ export default function HomePage() {
         abortControllersRef.current.delete(cardSnapshot.id);
       }
     },
-    [padZero]
+    [padZero, provider]
   );
 
   const handleAddFiles = useCallback((files: File[]) => {
@@ -574,6 +645,18 @@ export default function HomePage() {
       if (!card) return;
       void executeScanForCard(card, batchGenerationRef.current, {
         deepScan: false,
+      });
+    },
+    [executeScanForCard]
+  );
+
+  const handleRetryWithProvider = useCallback(
+    (cardId: string, targetProvider: ScanProviderPreference) => {
+      const card = cardsRef.current.find((c) => c.id === cardId);
+      if (!card) return;
+      void executeScanForCard(card, batchGenerationRef.current, {
+        deepScan: false,
+        providerOverride: targetProvider,
       });
     },
     [executeScanForCard]
@@ -886,8 +969,59 @@ export default function HomePage() {
           hasCards={cards.length > 0}
         />
 
+        {/* Mobile-safe OCR Provider Toggle */}
+        <section
+          aria-label="OCR প্রোভাইডার নির্বাচন"
+          data-testid="provider-toggle"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-2xs dark:border-slate-800 dark:bg-slate-900"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <Cpu
+              className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+              aria-hidden="true"
+            />
+            <span className="font-bangla text-xs font-semibold text-slate-700 dark:text-slate-200">
+              OCR ইঞ্জিন
+            </span>
+          </div>
+
+          <div
+            role="radiogroup"
+            aria-label="OCR প্রোভাইডার"
+            className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1 dark:border-slate-700 dark:bg-slate-950"
+          >
+            {(
+              [
+                { id: 'auto', label: 'Auto' },
+                { id: 'gemini', label: 'Gemini' },
+                { id: 'sarvam', label: 'Sarvam' },
+              ] as const
+            ).map((opt) => {
+              const active = provider === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  data-testid={`provider-option-${opt.id}`}
+                  onClick={() => setProvider(opt.id)}
+                  className={`font-mono-code min-h-[44px] rounded-lg px-3 text-xs font-semibold transition-colors ${
+                    active
+                      ? 'bg-emerald-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:bg-white/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
         <StagingStrip
           cards={orderedCards}
+          provider={provider}
           onToggleParentEnglish={handleToggleParentEnglish}
           onCropCard={handleOpenStagingCrop}
           onRemoveCard={handleDeleteCard}
@@ -909,6 +1043,7 @@ export default function HomePage() {
                 onCropAndRescan={handleOpenRescanCrop}
                 onDeepRescan={handleDeepRescan}
                 onRetryScan={handleRetryScan}
+                onRetryWithProvider={handleRetryWithProvider}
                 onDelete={handleDeleteCard}
               />
             ))}

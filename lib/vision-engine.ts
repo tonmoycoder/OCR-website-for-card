@@ -1,10 +1,12 @@
-import { GoogleGenAI, MediaResolution, ThinkingLevel } from '@google/genai';
-import { z } from 'zod';
+import { callGeminiNativeRest, collectGeminiApiKeys, redactSecrets } from './api-keys';
 import { extractWithGoogleCloudVision } from './cloud-vision';
 import {
   buildGroundedPrompt,
   buildVisionPrompt,
   buildVisionSchema,
+  RawExtractionSchema,
+  tryParseRawExtractionJson,
+  type RawExtractionResult,
 } from './gemini-schema';
 import {
   normalizeDob,
@@ -12,29 +14,25 @@ import {
   normalizeIdNumber,
   type ExtractedPersonData,
 } from './normalize-bd-doc';
+import {
+  extractWithSarvamVision,
+  hasSarvamApiKey,
+  structureOcrTextWithSarvam,
+} from './sarvam-ocr';
 
-export { buildGroundedPrompt, buildVisionPrompt, buildVisionSchema };
+export {
+  buildGroundedPrompt,
+  buildVisionPrompt,
+  buildVisionSchema,
+  collectGeminiApiKeys,
+  RawExtractionSchema,
+  type RawExtractionResult,
+};
 
-const RawExtractionSchema = z.object({
-  documentType: z
-    .enum(['NID', 'BIRTH_CERT_DIGITAL', 'BIRTH_CERT_OLD', 'UNKNOWN'])
-    .default('UNKNOWN'),
-  unionName: z.string().optional().default(''),
-  banglaName: z.string().default(''),
-  englishName: z.string().default(''),
-  isEnglishNameGenerated: z.boolean().default(false),
-  fatherNameBangla: z.string().default(''),
-  fatherNameEnglish: z.string().optional().default(''),
-  isFatherEnglishGenerated: z.boolean().optional().default(false),
-  motherNameBangla: z.string().default(''),
-  motherNameEnglish: z.string().optional().default(''),
-  isMotherEnglishGenerated: z.boolean().optional().default(false),
-  dob: z.string().default(''),
-  boxedDigitsSpaced: z.string().optional().default(''),
-  idNumber: z.string().default(''),
-});
+// Backwards-compatible alias
+export const collectGeminiKeys = collectGeminiApiKeys;
 
-export type RawExtractionResult = z.infer<typeof RawExtractionSchema>;
+export type ScanProviderPreference = 'auto' | 'gemini' | 'sarvam';
 
 export type ApiErrorCode =
   | 'INVALID_KEY'
@@ -46,14 +44,33 @@ export type ApiErrorCode =
   | 'BAD_REQUEST'
   | 'UNAUTHORIZED';
 
+export interface ProviderAttemptError {
+  provider: 'gemini' | 'sarvam' | 'cloud-vision' | 'openrouter' | 'ocr-space' | 'fallback';
+  model?: string;
+  keyLabel?: string; // masked index only e.g. "key#1", never secret
+  httpStatus?: number;
+  detail: string;
+  latencyMs?: number;
+}
+
+export interface ScanDebugInfo {
+  providersTried: string[];
+  keysTried: string[];
+  httpStatus?: number;
+  errors: ProviderAttemptError[];
+}
+
 export interface ScanExtractionResult {
   data: ExtractedPersonData;
   meta: {
     elapsedMs: number;
+    providerUsed: 'gemini' | 'sarvam' | 'cloud-vision' | 'openrouter' | 'ocr-space' | 'fallback';
     modelUsed: string;
     keyIndexUsed: number;
     deepScan: boolean;
     includeParentEnglish: boolean;
+    fallbackUsed?: boolean;
+    debugInfo?: ScanDebugInfo;
   };
 }
 
@@ -61,27 +78,40 @@ export class AiProviderError extends Error {
   public readonly statusCode: number;
   public readonly code: ApiErrorCode;
   public readonly debug: string;
+  public readonly debugInfo?: ScanDebugInfo;
 
   constructor(
     message: string,
     statusCode: number,
     code: ApiErrorCode,
-    debug = ''
+    debug = '',
+    debugInfo?: ScanDebugInfo
   ) {
     super(message);
     this.name = 'AiProviderError';
     this.statusCode = statusCode;
     this.code = code;
-    this.debug = debug;
+    this.debug = redactSecrets(debug);
+    this.debugInfo = debugInfo
+      ? {
+          ...debugInfo,
+          errors: debugInfo.errors.map((e) => ({
+            ...e,
+            detail: redactSecrets(e.detail),
+          })),
+        }
+      : undefined;
   }
 }
 
 export const CASCADE_DEADLINE_MS = 22_000;
 const MIN_REMAINING_BUDGET_MS = 2_500;
+const FAILOVER_RESERVE_MS = 6_000;
 const MAX_TRANSIENT_ATTEMPTS = 3;
-const AUTH_COOLDOWN_MS = 300_000; // 5 minutes
-const QUOTA_COOLDOWN_MS = 60_000; // 60 seconds
-const NOT_FOUND_COOLDOWN_MS = 1_800_000; // 30 minutes
+const MAX_OUTPUT_TOKENS = 4096;
+const AUTH_COOLDOWN_MS = 300_000; // 5 minutes per key
+const QUOTA_COOLDOWN_MS = 45_000; // 45 seconds per (key, model)
+const NOT_FOUND_COOLDOWN_MS = 1_800_000; // 30 minutes per (key, model)
 
 // Per-key and per-(key,model) circuit breaker
 const cooldownUntil = new Map<string, number>();
@@ -105,58 +135,45 @@ function markCooldown(id: string, ms: number) {
 }
 
 export const FAST_MODEL_CASCADE = [
+  'gemini-3.5-flash-lite',
   'gemini-3-flash-preview',
   'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
-  'gemini-3.5-flash-lite',
-  'gemini-4-hydrogen',
 ] as const;
 
 export const DEEP_MODEL_CASCADE = [
   'gemini-3-flash-preview',
-  'gemini-2.5-flash',
-  'gemini-4-hydrogen',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
+  'gemini-2.5-pro',
+  'gemini-2.5-flash',
 ] as const;
 
 export function buildThinkingConfig(
   model: string,
   deepMode: boolean
-): { thinkingBudget: number } | { thinkingLevel: ThinkingLevel } {
+): { thinkingBudget: number } | { thinkingLevel: 'MEDIUM' | 'HIGH' } {
   if (model.startsWith('gemini-2.5')) {
-    return { thinkingBudget: deepMode ? 512 : 0 };
+    return { thinkingBudget: deepMode ? 1024 : 512 };
   }
   return {
-    thinkingLevel: deepMode ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+    thinkingLevel: deepMode ? 'HIGH' : 'MEDIUM',
   };
-}
-
-export function collectGeminiKeys(): string[] {
-  const multi = (process.env.GEMINI_API_KEYS ?? '')
-    .split(',')
-    .map((k) => k.trim())
-    .filter(Boolean);
-  const single = (process.env.GEMINI_API_KEY ?? '').trim();
-  if (single && !multi.includes(single)) {
-    multi.push(single);
-  }
-  return multi;
 }
 
 export function classifyProviderError(err: unknown): {
   status: number;
-  kind: 'auth' | 'quota' | 'transient' | 'not_found' | 'parse' | 'other';
+  kind: 'auth' | 'quota' | 'transient' | 'not_found' | 'bad_request' | 'parse' | 'other';
   detail: string;
 } {
   const status =
     typeof err === 'object' && err !== null && 'status' in err
       ? Number((err as { status?: unknown }).status)
-      : err instanceof AiProviderError
-        ? err.statusCode
-        : 0;
+      : typeof err === 'object' && err !== null && 'statusCode' in err
+        ? Number((err as { statusCode?: unknown }).statusCode)
+        : err instanceof AiProviderError
+          ? err.statusCode
+          : 0;
 
-  const rawMsg = err instanceof Error ? err.message : String(err);
+  const rawMsg = redactSecrets(err instanceof Error ? err.message : String(err));
   const msg = rawMsg.toLowerCase();
   const detail = rawMsg.replace(/\s+/g, ' ').slice(0, 220);
 
@@ -165,9 +182,10 @@ export function classifyProviderError(err: unknown): {
     status === 403 ||
     msg.includes('api_key_invalid') ||
     msg.includes('api key not valid') ||
-    msg.includes('permission_denied')
+    msg.includes('permission_denied') ||
+    msg.includes('unauthorized')
   ) {
-    return { status: 401, kind: 'auth', detail };
+    return { status: status === 403 ? 403 : 401, kind: 'auth', detail };
   }
 
   if (
@@ -186,6 +204,10 @@ export function classifyProviderError(err: unknown): {
     msg.includes('no longer available')
   ) {
     return { status: 404, kind: 'not_found', detail };
+  }
+
+  if (status === 400 || msg.includes('invalid_argument') || msg.includes('bad request')) {
+    return { status: 400, kind: 'bad_request', detail };
   }
 
   if (
@@ -210,71 +232,15 @@ export function classifyProviderError(err: unknown): {
  * Parses model JSON output safely, recovering from markdown fences or minor truncation.
  */
 export function parseGeminiJsonSafe(rawText: string): RawExtractionResult {
-  const cleaned = rawText
-    .trim()
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
+  const parsed = tryParseRawExtractionJson(rawText);
+  if (parsed) return parsed;
 
-  try {
-    return RawExtractionSchema.parse(JSON.parse(cleaned));
-  } catch {
-    const start = cleaned.indexOf('{');
-    if (start >= 0) {
-      let candidate = cleaned.slice(start);
-      const end = candidate.lastIndexOf('}');
-      if (end > 0) {
-        candidate = candidate.slice(0, end + 1);
-      } else {
-        const quoteCount = (candidate.match(/(?<!\\)"/g) || []).length;
-        if (quoteCount % 2 === 1) candidate += '"';
-        candidate = candidate.replace(/,\s*$/, '') + '}';
-      }
-      try {
-        return RawExtractionSchema.parse(JSON.parse(candidate));
-      } catch {
-        const pick = (key: string) => {
-          const m = cleaned.match(new RegExp(`"${key}"\\s*:\\s*"([^"]*)"`));
-          return m ? m[1] : '';
-        };
-        const recovered: Record<string, unknown> = {
-          documentType: ['NID', 'BIRTH_CERT_DIGITAL', 'BIRTH_CERT_OLD', 'UNKNOWN'].includes(
-            pick('documentType')
-          )
-            ? pick('documentType')
-            : 'UNKNOWN',
-          unionName: pick('unionName'),
-          banglaName: pick('banglaName'),
-          englishName: pick('englishName'),
-          isEnglishNameGenerated: /"isEnglishNameGenerated"\s*:\s*true/.test(cleaned),
-          fatherNameBangla: pick('fatherNameBangla') || pick('fatherName'),
-          fatherNameEnglish: pick('fatherNameEnglish'),
-          isFatherEnglishGenerated: /"isFatherEnglishGenerated"\s*:\s*true/.test(cleaned),
-          motherNameBangla: pick('motherNameBangla') || pick('motherName'),
-          motherNameEnglish: pick('motherNameEnglish'),
-          isMotherEnglishGenerated: /"isMotherEnglishGenerated"\s*:\s*true/.test(cleaned),
-          dob: pick('dob'),
-          boxedDigitsSpaced: pick('boxedDigitsSpaced'),
-          idNumber: pick('idNumber'),
-        };
-        if (
-          recovered.banglaName ||
-          recovered.englishName ||
-          recovered.idNumber ||
-          recovered.boxedDigitsSpaced ||
-          recovered.dob
-        ) {
-          return RawExtractionSchema.parse(recovered);
-        }
-      }
-    }
-    throw new AiProviderError(
-      'AI থেকে প্রাপ্ত তথ্য সঠিকভাবে পড়া যায়নি (JSON ত্রুটি)।',
-      502,
-      'PARSE_ERROR',
-      cleaned.slice(0, 220)
-    );
-  }
+  throw new AiProviderError(
+    'AI থেকে প্রাপ্ত তথ্য সঠিকভাবে পড়া যায়নি (JSON ত্রুটি)।',
+    502,
+    'PARSE_ERROR',
+    rawText.trim().slice(0, 220)
+  );
 }
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
@@ -298,37 +264,38 @@ async function runGeminiGenerateContent(
   includeParentEnglish: boolean,
   timeoutMs: number
 ): Promise<RawExtractionResult> {
-  const ai = new GoogleGenAI({ apiKey });
-
-  const res = await withTimeout(
-    ai.models.generateContent({
-      model,
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            { inlineData: { data: base64Image, mimeType } },
-            { text: buildGroundedPrompt(includeParentEnglish) },
-          ],
-        },
-      ],
-      config: {
-        temperature: 0,
-        maxOutputTokens: includeParentEnglish ? 768 : 480,
-        responseMimeType: 'application/json',
-        responseSchema: buildVisionSchema(includeParentEnglish) as unknown as Record<
-          string,
-          unknown
-        >,
-        mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
-        thinkingConfig: buildThinkingConfig(model, deepMode),
+  const res = await callGeminiNativeRest({
+    apiKey,
+    model,
+    timeoutMs,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          { inlineData: { data: base64Image, mimeType } },
+          { text: buildGroundedPrompt(includeParentEnglish) },
+        ],
       },
-    }),
-    timeoutMs
-  );
+    ],
+    generationConfig: {
+      temperature: 0,
+      maxOutputTokens: MAX_OUTPUT_TOKENS,
+      responseMimeType: 'application/json',
+      responseSchema: buildVisionSchema(includeParentEnglish),
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+      thinkingConfig: buildThinkingConfig(model, deepMode),
+    },
+  });
 
-  const text = res.text ?? '';
-  if (!text.trim()) {
+  if (!res.ok) {
+    const err = new Error(res.errorMessage || `Gemini HTTP ${res.status}`) as Error & {
+      status: number;
+    };
+    err.status = res.status || 502;
+    throw err;
+  }
+
+  if (!res.text.trim()) {
     throw new AiProviderError(
       'ডকুমেন্ট থেকে কোনো টেক্সট পাওয়া যায়নি।',
       422,
@@ -337,7 +304,7 @@ async function runGeminiGenerateContent(
     );
   }
 
-  return parseGeminiJsonSafe(text);
+  return parseGeminiJsonSafe(res.text);
 }
 
 async function runOpenRouterFallback(
@@ -362,7 +329,7 @@ async function runOpenRouterFallback(
       body: JSON.stringify({
         model,
         temperature: 0,
-        max_tokens: includeParentEnglish ? 768 : 480,
+        max_tokens: MAX_OUTPUT_TOKENS,
         messages: [
           { role: 'system', content: promptText },
           {
@@ -371,8 +338,8 @@ async function runOpenRouterFallback(
               {
                 type: 'text',
                 text: includeParentEnglish
-                  ? 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, fatherNameEnglish, isFatherEnglishGenerated, motherNameBangla, motherNameEnglish, isMotherEnglishGenerated, dob, boxedDigitsSpaced, idNumber.'
-                  : 'Extract JSON with documentType, unionName, banglaName, englishName, isEnglishNameGenerated, fatherNameBangla, motherNameBangla, dob, boxedDigitsSpaced, idNumber.',
+                  ? 'Extract JSON with detectedScript, rawIdDigitsOriginalScript, rawDobOriginalScript, dobInWords, boxedDigitsSpaced, documentType, unionName, banglaName, englishName, isEnglishNameGenerated, isBanglaNameGenerated, fatherNameBangla, isFatherBanglaGenerated, motherNameBangla, isMotherBanglaGenerated, dob, idNumber, fatherNameEnglish, isFatherEnglishGenerated, motherNameEnglish, isMotherEnglishGenerated.'
+                  : 'Extract JSON with detectedScript, rawIdDigitsOriginalScript, rawDobOriginalScript, dobInWords, boxedDigitsSpaced, documentType, unionName, banglaName, englishName, isEnglishNameGenerated, isBanglaNameGenerated, fatherNameBangla, isFatherBanglaGenerated, motherNameBangla, isMotherBanglaGenerated, dob, idNumber.',
               },
               {
                 type: 'image_url',
@@ -444,15 +411,21 @@ async function runOcrSpaceBackup(
   if (!idMatch && !dobMatch && !nameMatch) return null;
 
   return {
+    rawIdDigitsOriginalScript: idMatch,
+    rawDobOriginalScript: dobMatch,
+    dobInWords: '',
     documentType: idMatch.length === 17 && !/^\d{3}\s/.test(text) ? 'BIRTH_CERT_DIGITAL' : 'NID',
     unionName: /বেগমপুর|begampur/i.test(text) ? 'Begampur Union Parishad' : '',
     banglaName: '',
     englishName: nameMatch,
     isEnglishNameGenerated: false,
+    isBanglaNameGenerated: false,
     fatherNameBangla: '',
+    isFatherBanglaGenerated: false,
     fatherNameEnglish: '',
     isFatherEnglishGenerated: false,
     motherNameBangla: '',
+    isMotherBanglaGenerated: false,
     motherNameEnglish: '',
     isMotherEnglishGenerated: false,
     dob: dobMatch ? normalizeDob(dobMatch) : '',
@@ -483,7 +456,7 @@ async function runOpenAiCompatibleFallback(
       body: JSON.stringify({
         model,
         temperature: 0,
-        max_tokens: includeParentEnglish ? 768 : 480,
+        max_tokens: MAX_OUTPUT_TOKENS,
         response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: buildGroundedPrompt(includeParentEnglish) },
@@ -492,7 +465,7 @@ async function runOpenAiCompatibleFallback(
             content: [
               {
                 type: 'text',
-                text: 'Extract JSON matching schema including boxedDigitsSpaced.',
+                text: 'Extract JSON matching schema including boxedDigitsSpaced and dobInWords.',
               },
               {
                 type: 'image_url',
@@ -516,6 +489,21 @@ async function runOpenAiCompatibleFallback(
   return parseGeminiJsonSafe(content);
 }
 
+function isCoreEmpty(normalized: ExtractedPersonData): boolean {
+  return (
+    !normalized.banglaName &&
+    !normalized.englishName &&
+    !normalized.idNumber &&
+    !normalized.dob
+  );
+}
+
+function addUnique(list: string[], value: string) {
+  if (value && !list.includes(value)) {
+    list.push(value);
+  }
+}
+
 export async function extractBdDocumentWithAi(
   base64Image: string,
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
@@ -523,239 +511,524 @@ export async function extractBdDocumentWithAi(
     padZero?: boolean;
     deepScan?: boolean;
     includeParentEnglish?: boolean;
+    provider?: ScanProviderPreference;
   } = {}
 ): Promise<ScanExtractionResult> {
   const t0 = Date.now();
   const padZero = options.padZero ?? true;
   const deepMode = options.deepScan ?? false;
   const includeParentEnglish = options.includeParentEnglish ?? false;
+  const provider: ScanProviderPreference = options.provider ?? 'auto';
 
   const remainingBudget = () => CASCADE_DEADLINE_MS - (Date.now() - t0);
 
-  // Optional Google Lens engine (Cloud Vision DOCUMENT_TEXT_DETECTION)
-  try {
-    const visionResult = await extractWithGoogleCloudVision(
-      base64Image,
-      padZero,
-      includeParentEnglish
-    );
-    if (visionResult) {
+  const providersTried: string[] = [];
+  const keysTried: string[] = [];
+  const errors: ProviderAttemptError[] = [];
+  const failureNotes: string[] = [];
+
+  const buildDebugInfo = (httpStatus?: number): ScanDebugInfo => ({
+    providersTried: [...providersTried],
+    keysTried: [...keysTried],
+    ...(httpStatus !== undefined
+      ? { httpStatus }
+      : errors.length > 0 && errors[errors.length - 1].httpStatus
+        ? { httpStatus: errors[errors.length - 1].httpStatus }
+        : {}),
+    errors: errors.map((e) => ({ ...e, detail: redactSecrets(e.detail) })),
+  });
+
+  // Direct Sarvam-only routing (skip Google Cloud Vision & Gemini completely)
+  if (provider === 'sarvam') {
+    addUnique(providersTried, 'sarvam');
+    if (!hasSarvamApiKey()) {
+      const errDetail = 'SARVAM_API_KEY is missing in server environment.';
+      errors.push({
+        provider: 'sarvam',
+        httpStatus: 500,
+        detail: errDetail,
+      });
+      throw new AiProviderError(
+        'সার্ভারে SARVAM_API_KEY কনফিগার করা নেই।',
+        500,
+        'MISSING_KEY',
+        errDetail,
+        buildDebugInfo(500)
+      );
+    }
+
+    const attemptStart = Date.now();
+    try {
+      const sarvamRes = await extractWithSarvamVision(base64Image, mimeType, {
+        includeParentEnglish,
+        timeoutMs: CASCADE_DEADLINE_MS,
+      });
+
+      const raw =
+        sarvamRes.extracted ??
+        (sarvamRes.rawText.trim()
+          ? await structureOcrTextWithSarvam(sarvamRes.rawText, {
+              includeParentEnglish,
+              timeoutMs: Math.max(remainingBudget(), 2_500),
+            })
+          : null);
+
+      if (!raw) {
+        throw new AiProviderError(
+          'ডকুমেন্ট থেকে কোনো টেক্সট পাওয়া যায়নি।',
+          422,
+          'UNREADABLE',
+          'Sarvam returned empty extraction',
+          buildDebugInfo(422)
+        );
+      }
+
+      const normalized = normalizeExtractedData(raw, {
+        padZero,
+        includeParentEnglish,
+      });
+
+      if (isCoreEmpty(normalized)) {
+        throw new AiProviderError(
+          'ছবি থেকে নাম, জন্ম তারিখ বা আইডি নম্বর পড়া যায়নি। অনুগ্রহ করে ছবিটি ক্রপ করে আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
+          422,
+          'UNREADABLE',
+          `sarvam/${sarvamRes.modelUsed} returned empty core fields`,
+          buildDebugInfo(422)
+        );
+      }
+
       return {
-        data: visionResult.data,
+        data: normalized,
         meta: {
-          elapsedMs: visionResult.elapsedMs,
-          modelUsed: 'google-cloud-vision',
+          elapsedMs: Date.now() - t0,
+          providerUsed: 'sarvam',
+          modelUsed: sarvamRes.modelUsed,
           keyIndexUsed: 0,
           deepScan: deepMode,
           includeParentEnglish,
+          fallbackUsed: false,
+          debugInfo: buildDebugInfo(),
         },
       };
+    } catch (err) {
+      if (err instanceof AiProviderError) {
+        throw new AiProviderError(
+          err.message,
+          err.statusCode,
+          err.code,
+          err.debug,
+          err.debugInfo ?? buildDebugInfo(err.statusCode)
+        );
+      }
+      const info = classifyProviderError(err);
+      errors.push({
+        provider: 'sarvam',
+        httpStatus: info.status,
+        detail: info.detail,
+        latencyMs: Date.now() - attemptStart,
+      });
+      const debugSummary = `sarvam:${info.status}(${info.detail.slice(0, 120)})`;
+      const dbg = buildDebugInfo(info.status);
+
+      if (info.kind === 'auth') {
+        throw new AiProviderError(
+          'Sarvam API কী সঠিক নয় বা অনুমোদিত নয়। অনুগ্রহ করে সার্ভারের SARVAM_API_KEY যাচাই করুন।',
+          401,
+          'INVALID_KEY',
+          debugSummary,
+          dbg
+        );
+      }
+      if (info.kind === 'quota') {
+        throw new AiProviderError(
+          'Sarvam API কোটা আপাতত শেষ হয়েছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন অথবা Gemini ব্যবহার করুন।',
+          429,
+          'QUOTA_EXCEEDED',
+          debugSummary,
+          dbg
+        );
+      }
+      throw new AiProviderError(
+        'Sarvam AI সার্ভার থেকে দ্রুত উত্তর পাওয়া যায়নি। ছবিটি আরও পরিষ্কারভাবে ক্রপ করে আবার চেষ্টা করুন বা Gemini চালান।',
+        info.status === 408 ? 408 : 502,
+        'UPSTREAM_BUSY',
+        debugSummary,
+        dbg
+      );
     }
-  } catch {
-    // Seamlessly fall through to Gemini MEDIA_RESOLUTION_HIGH
   }
 
-  const keys = collectGeminiKeys();
-  if (keys.length === 0) {
+  // Optional Google Cloud Vision booster (for 'auto' or 'gemini')
+  if (process.env.GOOGLE_CLOUD_VISION_API_KEY?.trim()) {
+    addUnique(providersTried, 'cloud-vision');
+    try {
+      const visionResult = await extractWithGoogleCloudVision(
+        base64Image,
+        padZero,
+        includeParentEnglish
+      );
+      if (visionResult) {
+        return {
+          data: visionResult.data,
+          meta: {
+            elapsedMs: visionResult.elapsedMs,
+            providerUsed: 'cloud-vision',
+            modelUsed: 'google-cloud-vision',
+            keyIndexUsed: 0,
+            deepScan: deepMode,
+            includeParentEnglish,
+            fallbackUsed: false,
+            debugInfo: buildDebugInfo(),
+          },
+        };
+      }
+    } catch (err) {
+      const detail = redactSecrets(
+        err instanceof Error ? err.message : String(err)
+      ).slice(0, 140);
+      failureNotes.push(`cloud-vision:${detail}`);
+      errors.push({
+        provider: 'cloud-vision',
+        httpStatus: 502,
+        detail,
+      });
+    }
+  }
+
+  const keys = collectGeminiApiKeys();
+  const sarvamAvailable = provider === 'auto' && hasSarvamApiKey();
+
+  if (keys.length === 0 && !sarvamAvailable) {
+    const errDetail = 'No GEMINI_API_KEY or GEMINI_API_KEYS set in server environment.';
+    errors.push({
+      provider: 'gemini',
+      httpStatus: 500,
+      detail: errDetail,
+    });
     throw new AiProviderError(
       'সার্ভারে GEMINI_API_KEY বা GEMINI_API_KEYS কনফিগার করা নেই।',
       500,
       'MISSING_KEY',
-      'No GEMINI_API_KEY or GEMINI_API_KEYS set in server environment.'
+      errDetail,
+      buildDebugInfo(500)
     );
   }
 
   const models = deepMode ? DEEP_MODEL_CASCADE : FAST_MODEL_CASCADE;
-  const failureNotes: string[] = [];
   let sawQuota = false;
-  let sawAuthOnly = true;
+  let sawAuthOnly = keys.length > 0;
   let transientAttempts = 0;
 
-  for (
-    let keyIndex = 0;
-    keyIndex < keys.length && transientAttempts < MAX_TRANSIENT_ATTEMPTS;
-    keyIndex += 1
-  ) {
-    const keyTag = `key:${keyIndex}`;
-    if (isCoolingDown(keyTag)) continue;
-    const apiKey = keys[keyIndex];
+  if (keys.length > 0) {
+    addUnique(providersTried, 'gemini');
+    const geminiReserveMs = sarvamAvailable ? FAILOVER_RESERVE_MS : MIN_REMAINING_BUDGET_MS;
 
+    // Model-outer, key-inner rotation: a 429 on key#1 immediately tries key#2 on the top model
     for (const model of models) {
       if (transientAttempts >= MAX_TRANSIENT_ATTEMPTS) break;
 
-      const remainingMs = remainingBudget();
-      if (remainingMs < MIN_REMAINING_BUDGET_MS) {
-        failureNotes.push(`deadline(${remainingMs}ms)`);
-        break;
+      for (let keyIndex = 0; keyIndex < keys.length; keyIndex += 1) {
+        if (transientAttempts >= MAX_TRANSIENT_ATTEMPTS) break;
+
+        const keyTag = `key:${keyIndex}`;
+        const keyLabel = `key#${keyIndex + 1}`;
+        if (isCoolingDown(keyTag)) continue;
+
+        const pairTag = `${keyTag}:${model}`;
+        if (isCoolingDown(pairTag)) continue;
+
+        const remainingMs = remainingBudget();
+        if (remainingMs < geminiReserveMs) {
+          failureNotes.push(`deadline(${remainingMs}ms)`);
+          break;
+        }
+
+        addUnique(keysTried, keyLabel);
+        const apiKey = keys[keyIndex];
+        const maxAttemptMs = sarvamAvailable
+          ? deepMode
+            ? 10_000
+            : 7_500
+          : deepMode
+            ? 20_000
+            : 14_000;
+        const availableForAttempt = sarvamAvailable
+          ? remainingMs - FAILOVER_RESERVE_MS
+          : remainingMs;
+        const attemptTimeoutMs = Math.max(1_000, Math.min(maxAttemptMs, availableForAttempt));
+        const attemptStart = Date.now();
+
+        try {
+          const raw = await runGeminiGenerateContent(
+            apiKey,
+            model,
+            base64Image,
+            mimeType,
+            deepMode,
+            includeParentEnglish,
+            attemptTimeoutMs
+          );
+          const normalized = normalizeExtractedData(raw, {
+            padZero,
+            includeParentEnglish,
+          });
+
+          if (isCoreEmpty(normalized)) {
+            throw new AiProviderError(
+              'ছবি থেকে নাম, জন্ম তারিখ বা আইডি নম্বর পড়া যায়নি। অনুগ্রহ করে ছবিটি ক্রপ করে আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
+              422,
+              'UNREADABLE',
+              `model=${model} ${keyLabel} returned empty core fields`,
+              buildDebugInfo(422)
+            );
+          }
+
+          return {
+            data: normalized,
+            meta: {
+              elapsedMs: Date.now() - t0,
+              providerUsed: 'gemini',
+              modelUsed: model,
+              keyIndexUsed: keyIndex + 1,
+              deepScan: deepMode,
+              includeParentEnglish,
+              fallbackUsed: keyIndex > 0 || model !== models[0],
+              debugInfo: buildDebugInfo(),
+            },
+          };
+        } catch (err) {
+          if (err instanceof AiProviderError && err.code === 'UNREADABLE') {
+            throw err;
+          }
+          const info = classifyProviderError(err);
+          const latencyMs = Date.now() - attemptStart;
+          failureNotes.push(`k${keyIndex + 1}/${model}:${info.status}(${info.detail.slice(0, 90)})`);
+          errors.push({
+            provider: 'gemini',
+            model,
+            keyLabel,
+            httpStatus: info.status,
+            detail: info.detail,
+            latencyMs,
+          });
+
+          if (info.kind === 'auth') {
+            markCooldown(keyTag, AUTH_COOLDOWN_MS);
+            continue; // Does NOT consume transientAttempts
+          }
+
+          sawAuthOnly = false;
+
+          if (info.kind === 'not_found' || info.kind === 'bad_request') {
+            markCooldown(pairTag, NOT_FOUND_COOLDOWN_MS);
+            continue; // Does NOT consume transientAttempts
+          }
+
+          if (info.kind === 'quota') {
+            sawQuota = true;
+            markCooldown(pairTag, QUOTA_COOLDOWN_MS);
+            continue; // Does NOT consume transientAttempts so all keys are always rotated
+          }
+
+          transientAttempts += 1;
+        }
       }
 
-      const pairTag = `${keyTag}:${model}`;
-      if (isCoolingDown(pairTag)) continue;
+      if (remainingBudget() < geminiReserveMs) {
+        break;
+      }
+    }
+  }
 
-      const attemptTimeoutMs = Math.min(deepMode ? 20_000 : 14_000, remainingMs);
+  // Automatic failover to Sarvam AI when provider === 'auto' and Sarvam key is configured
+  if (sarvamAvailable) {
+    addUnique(providersTried, 'sarvam');
+    const sarvamTimeoutMs = Math.max(remainingBudget(), FAILOVER_RESERVE_MS);
+    const attemptStart = Date.now();
+    try {
+      const sarvamRes = await extractWithSarvamVision(base64Image, mimeType, {
+        includeParentEnglish,
+        timeoutMs: sarvamTimeoutMs,
+      });
+      const raw =
+        sarvamRes.extracted ??
+        (sarvamRes.rawText.trim()
+          ? await structureOcrTextWithSarvam(sarvamRes.rawText, {
+              includeParentEnglish,
+              timeoutMs: Math.max(remainingBudget(), 2_500),
+            })
+          : null);
 
-      try {
-        const raw = await runGeminiGenerateContent(
-          apiKey,
-          model,
-          base64Image,
-          mimeType,
-          deepMode,
-          includeParentEnglish,
-          attemptTimeoutMs
-        );
+      if (raw) {
         const normalized = normalizeExtractedData(raw, {
           padZero,
           includeParentEnglish,
         });
-
-        const isAllCoreEmpty =
-          !normalized.banglaName &&
-          !normalized.englishName &&
-          !normalized.idNumber &&
-          !normalized.dob;
-
-        if (isAllCoreEmpty) {
-          throw new AiProviderError(
-            'ছবি থেকে নাম, জন্ম তারিখ বা আইডি নম্বর পড়া যায়নি। অনুগ্রহ করে ছবিটি ক্রপ করে আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
-            422,
-            'UNREADABLE',
-            `model=${model} key#${keyIndex + 1} returned empty core fields`
-          );
+        if (!isCoreEmpty(normalized)) {
+          return {
+            data: normalized,
+            meta: {
+              elapsedMs: Date.now() - t0,
+              providerUsed: 'sarvam',
+              modelUsed: sarvamRes.modelUsed,
+              keyIndexUsed: 0,
+              deepScan: deepMode,
+              includeParentEnglish,
+              fallbackUsed: true,
+              debugInfo: buildDebugInfo(),
+            },
+          };
         }
-
-        return {
-          data: normalized,
-          meta: {
-            elapsedMs: Date.now() - t0,
-            modelUsed: model,
-            keyIndexUsed: keyIndex + 1,
-            deepScan: deepMode,
-            includeParentEnglish,
-          },
-        };
-      } catch (err) {
-        if (err instanceof AiProviderError && err.code === 'UNREADABLE') {
-          throw err;
-        }
-        const info = classifyProviderError(err);
-        failureNotes.push(`k${keyIndex + 1}/${model}:${info.status}(${info.detail.slice(0, 90)})`);
-
-        if (info.kind === 'auth') {
-          markCooldown(keyTag, AUTH_COOLDOWN_MS);
-          break; // Does NOT consume transientAttempts
-        }
-
         sawAuthOnly = false;
+        errors.push({
+          provider: 'sarvam',
+          model: sarvamRes.modelUsed,
+          httpStatus: 422,
+          detail: 'Sarvam returned empty core fields',
+          latencyMs: Date.now() - attemptStart,
+        });
+      } else {
+        sawAuthOnly = false;
+      }
+    } catch (err) {
+      const info = classifyProviderError(err);
+      failureNotes.push(`sarvam:${info.status}(${info.detail.slice(0, 90)})`);
+      errors.push({
+        provider: 'sarvam',
+        httpStatus: info.status,
+        detail: info.detail,
+        latencyMs: Date.now() - attemptStart,
+      });
+      if (info.kind !== 'auth') {
+        sawAuthOnly = false;
+      }
+      if (info.kind === 'quota') {
+        sawQuota = true;
+      }
+    }
+  }
 
-        if (info.kind === 'not_found') {
-          markCooldown(pairTag, NOT_FOUND_COOLDOWN_MS);
-          continue; // Does NOT consume transientAttempts
+  // Secondary backups only for provider === 'auto' while deadline budget >= 2500ms
+  if (provider === 'auto' && remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
+    if (process.env.OPENROUTER_API_KEY?.trim()) {
+      addUnique(providersTried, 'openrouter');
+      try {
+        const openRouterBackup = await runOpenRouterFallback(
+          base64Image,
+          mimeType,
+          includeParentEnglish,
+          remainingBudget()
+        );
+        if (openRouterBackup) {
+          return {
+            data: normalizeExtractedData(openRouterBackup, {
+              padZero,
+              includeParentEnglish,
+            }),
+            meta: {
+              elapsedMs: Date.now() - t0,
+              providerUsed: 'openrouter',
+              modelUsed: process.env.OPENROUTER_MODEL?.trim() || 'openrouter-free',
+              keyIndexUsed: 0,
+              deepScan: deepMode,
+              includeParentEnglish,
+              fallbackUsed: true,
+              debugInfo: buildDebugInfo(),
+            },
+          };
         }
+      } catch (err) {
+        const detail = redactSecrets(
+          err instanceof Error ? err.message : String(err)
+        ).slice(0, 120);
+        failureNotes.push(`openrouter:${detail}`);
+        errors.push({ provider: 'openrouter', httpStatus: 502, detail });
+      }
+    }
+  }
 
-        transientAttempts += 1;
-
-        if (info.kind === 'quota') {
-          sawQuota = true;
-          markCooldown(pairTag, QUOTA_COOLDOWN_MS);
+  if (provider === 'auto' && remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
+    if (process.env.OCR_SPACE_API_KEY?.trim()) {
+      addUnique(providersTried, 'ocr-space');
+      try {
+        const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType, remainingBudget());
+        if (ocrBackup) {
+          return {
+            data: normalizeExtractedData(ocrBackup, {
+              padZero,
+              includeParentEnglish,
+            }),
+            meta: {
+              elapsedMs: Date.now() - t0,
+              providerUsed: 'ocr-space',
+              modelUsed: 'ocr-space-backup',
+              keyIndexUsed: 0,
+              deepScan: false,
+              includeParentEnglish,
+              fallbackUsed: true,
+              debugInfo: buildDebugInfo(),
+            },
+          };
         }
+      } catch (err) {
+        const detail = redactSecrets(
+          err instanceof Error ? err.message : String(err)
+        ).slice(0, 120);
+        failureNotes.push(`ocr-space:${detail}`);
+        errors.push({ provider: 'ocr-space', httpStatus: 502, detail });
       }
-    }
-
-    if (remainingBudget() < MIN_REMAINING_BUDGET_MS) {
-      break;
     }
   }
 
-  // Fallback chain: OpenRouter -> OCR.space -> Custom OpenAI endpoint (only while deadline budget >= 2500ms)
-  if (remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
-    try {
-      const openRouterBackup = await runOpenRouterFallback(
-        base64Image,
-        mimeType,
-        includeParentEnglish,
-        remainingBudget()
-      );
-      if (openRouterBackup) {
-        return {
-          data: normalizeExtractedData(openRouterBackup, {
-            padZero,
-            includeParentEnglish,
-          }),
-          meta: {
-            elapsedMs: Date.now() - t0,
-            modelUsed: process.env.OPENROUTER_MODEL?.trim() || 'openrouter-free',
-            keyIndexUsed: 0,
-            deepScan: deepMode,
-            includeParentEnglish,
-          },
-        };
+  if (provider === 'auto' && remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
+    if (process.env.FALLBACK_API_BASE_URL?.trim() && process.env.FALLBACK_API_KEY?.trim()) {
+      addUnique(providersTried, 'fallback');
+      try {
+        const oaiBackup = await runOpenAiCompatibleFallback(
+          base64Image,
+          mimeType,
+          includeParentEnglish,
+          remainingBudget()
+        );
+        if (oaiBackup) {
+          return {
+            data: normalizeExtractedData(oaiBackup, {
+              padZero,
+              includeParentEnglish,
+            }),
+            meta: {
+              elapsedMs: Date.now() - t0,
+              providerUsed: 'fallback',
+              modelUsed: process.env.FALLBACK_MODEL?.trim() || 'fallback',
+              keyIndexUsed: 0,
+              deepScan: false,
+              includeParentEnglish,
+              fallbackUsed: true,
+              debugInfo: buildDebugInfo(),
+            },
+          };
+        }
+      } catch (err) {
+        const detail = redactSecrets(
+          err instanceof Error ? err.message : String(err)
+        ).slice(0, 120);
+        failureNotes.push(`oai-fallback:${detail}`);
+        errors.push({ provider: 'fallback', httpStatus: 502, detail });
       }
-    } catch (err) {
-      failureNotes.push(`openrouter:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
-    }
-  }
-
-  if (remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
-    try {
-      const ocrBackup = await runOcrSpaceBackup(base64Image, mimeType, remainingBudget());
-      if (ocrBackup) {
-        return {
-          data: normalizeExtractedData(ocrBackup, {
-            padZero,
-            includeParentEnglish,
-          }),
-          meta: {
-            elapsedMs: Date.now() - t0,
-            modelUsed: 'ocr-space-backup',
-            keyIndexUsed: 0,
-            deepScan: false,
-            includeParentEnglish,
-          },
-        };
-      }
-    } catch (err) {
-      failureNotes.push(`ocr-space:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
-    }
-  }
-
-  if (remainingBudget() >= MIN_REMAINING_BUDGET_MS) {
-    try {
-      const oaiBackup = await runOpenAiCompatibleFallback(
-        base64Image,
-        mimeType,
-        includeParentEnglish,
-        remainingBudget()
-      );
-      if (oaiBackup) {
-        return {
-          data: normalizeExtractedData(oaiBackup, {
-            padZero,
-            includeParentEnglish,
-          }),
-          meta: {
-            elapsedMs: Date.now() - t0,
-            modelUsed: process.env.FALLBACK_MODEL?.trim() || 'fallback',
-            keyIndexUsed: 0,
-            deepScan: false,
-            includeParentEnglish,
-          },
-        };
-      }
-    } catch (err) {
-      failureNotes.push(`oai-fallback:${err instanceof Error ? err.message.slice(0, 60) : 'err'}`);
     }
   }
 
   const debugSummary =
     failureNotes.join(' | ').slice(0, 450) || 'All configured keys/models are cooling down.';
 
-  if (sawAuthOnly && failureNotes.length > 0) {
+  if (sawAuthOnly && errors.length > 0) {
     throw new AiProviderError(
       'Gemini API কী সঠিক নয় বা অনুমোদিত নয়। অনুগ্রহ করে সার্ভারের API কী যাচাই করে আবার চেষ্টা করুন।',
       401,
       'INVALID_KEY',
-      debugSummary
+      debugSummary,
+      buildDebugInfo(401)
     );
   }
 
@@ -764,14 +1037,19 @@ export async function extractBdDocumentWithAi(
       'ফ্রি API কোটা আপাতত শেষ হয়েছে। কয়েক সেকেন্ড পর আবার চেষ্টা করুন অথবা গভীর স্ক্যান ব্যবহার করুন।',
       429,
       'QUOTA_EXCEEDED',
-      debugSummary
+      debugSummary,
+      buildDebugInfo(429)
     );
   }
 
+  const finalStatus =
+    errors.length > 0 && errors.every((e) => e.httpStatus === 408) ? 408 : 502;
+
   throw new AiProviderError(
     'AI সার্ভার থেকে দ্রুত উত্তর পাওয়া যায়নি। ছবিটি আরও পরিষ্কারভাবে ক্রপ করে আবার চেষ্টা করুন বা গভীর স্ক্যান চালান।',
-    502,
+    finalStatus,
     'UPSTREAM_BUSY',
-    debugSummary
+    debugSummary,
+    buildDebugInfo(finalStatus)
   );
 }

@@ -14,7 +14,7 @@ export interface ProcessedImageResult {
   sizeBytes: number;
 }
 
-const MAX_DIMENSION = 1600;
+const MAX_DIMENSION = 1800;
 const JPEG_QUALITY = 0.92;
 const SOFT_MAX_BYTES = 1200 * 1024; // 1.2 MB soft cap so normal cards stay at exact 0.92 well below 4 MB /api/scan limit
 const MIN_JPEG_QUALITY = 0.84;
@@ -137,7 +137,7 @@ export async function processImageForScan(
       ? Math.min(rotCanvas.height - sy, Math.round(cropArea.height))
       : rotCanvas.height;
 
-    // Step 3: Scale longest edge to 1600px (crisp A4 Bangla certificates & NID matras, lightweight upload)
+    // Step 3: Scale longest edge to 1800px (crisp A4 Bangla certificates & NID matras, lightweight upload)
     const longestSide = Math.max(sw, sh);
     const scale = longestSide > MAX_DIMENSION ? MAX_DIMENSION / longestSide : 1;
     const outWidth = Math.max(1, Math.round(sw * scale));
