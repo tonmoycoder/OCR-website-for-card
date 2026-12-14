@@ -4,6 +4,7 @@ import {
   type BrcSegmentCheck,
 } from './bd-brc-validator';
 import {
+  autoCorrect48UsingWords,
   convertOriginalScriptDigits,
   detect48DigitMismatch,
   type Digit48MismatchCheck,
@@ -41,6 +42,7 @@ export interface ExtractedPersonData {
   idNumber: string;
   brcSegments?: BrcSegmentCheck;
   digit48Check?: Digit48MismatchCheck;
+  autoFixes?: string[];
   warnings: string[];
 }
 
@@ -317,7 +319,7 @@ export function normalizeExtractedData(
     padZero
   );
   const dobFallback = rawDobOriginalScript ? normalizeDob(rawDobOriginalScript, padZero) : '';
-  const dob = /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(dobPrimary)
+  let dob = /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(dobPrimary)
     ? dobPrimary
     : /^\d{1,2}\/\d{1,2}\/\d{4}$/.test(dobFallback)
       ? dobFallback
@@ -342,21 +344,45 @@ export function normalizeExtractedData(
 
   let idNumber = normalizeIdNumber(rawId);
   const validLengths = VALID_ID_LENGTHS[documentType] ?? VALID_ID_LENGTHS.UNKNOWN;
-  if (
-    !skipBoxedReconcile &&
-    (!idNumber ||
-      (!validLengths.includes(idNumber.length) &&
-        validLengths.includes(convertedOriginalId.length)))
-  ) {
-    if (convertedOriginalId) {
+
+  if (!skipBoxedReconcile) {
+    const hasBanglaBoxed = /[০-৯]/.test(rawBoxedTrimmed);
+    const hasBanglaOrig = /[০-৯]/.test(rawIdDigitsOriginalScript);
+    const boxedNoQuestion = cleanedBoxed && !cleanedBoxed.includes('?');
+    const convertedBoxedDigits = boxedNoQuestion ? convertOriginalScriptDigits(cleanedBoxed) : '';
+
+    // Deterministically prefer Bangla script conversion (৪ -> 4, ৮ -> 8) over VLM's ASCII idNumber
+    if (hasBanglaBoxed && boxedNoQuestion && validLengths.includes(convertedBoxedDigits.length)) {
+      idNumber = convertedBoxedDigits;
+    } else if (hasBanglaOrig && validLengths.includes(convertedOriginalId.length)) {
       idNumber = convertedOriginalId;
+    } else if (
+      !idNumber ||
+      (!validLengths.includes(idNumber.length) && validLengths.includes(convertedOriginalId.length))
+    ) {
+      if (convertedOriginalId) {
+        idNumber = convertedOriginalId;
+      }
+    }
+
+    if (cleanedBoxed) {
+      const reconciled = reconcileBoxedIdNumber(idNumber, cleanedBoxed, documentType);
+      idNumber = reconciled.idNumber;
+      warnings.push(...reconciled.warnings);
     }
   }
 
-  if (!skipBoxedReconcile && cleanedBoxed) {
-    const reconciled = reconcileBoxedIdNumber(idNumber, cleanedBoxed, documentType);
-    idNumber = reconciled.idNumber;
-    warnings.push(...reconciled.warnings);
+  let autoFixes: string[] = [];
+  if (!skipBoxedReconcile && dobInWords) {
+    const fixed48 = autoCorrect48UsingWords({
+      dob,
+      dobInWords,
+      idNumber,
+      documentType,
+    });
+    dob = fixed48.dob;
+    idNumber = fixed48.idNumber;
+    autoFixes = fixed48.autoFixes;
   }
 
   if (documentType === 'NID' && ![10, 13, 17].includes(idNumber.length)) {
@@ -437,6 +463,7 @@ export function normalizeExtractedData(
     idNumber,
     ...(brcSegments ? { brcSegments } : {}),
     ...(dobInWords || digit48Check.hasMismatch ? { digit48Check } : {}),
+    ...(autoFixes.length > 0 ? { autoFixes } : {}),
     warnings,
   };
 }

@@ -18,6 +18,7 @@ import {
   extractWithSarvamVision,
   hasSarvamApiKey,
   structureOcrTextWithSarvam,
+  transliterateWithSarvam,
 } from './sarvam-ocr';
 
 export {
@@ -94,12 +95,12 @@ export class AiProviderError extends Error {
     this.debug = redactSecrets(debug);
     this.debugInfo = debugInfo
       ? {
-          ...debugInfo,
-          errors: debugInfo.errors.map((e) => ({
-            ...e,
-            detail: redactSecrets(e.detail),
-          })),
-        }
+        ...debugInfo,
+        errors: debugInfo.errors.map((e) => ({
+          ...e,
+          detail: redactSecrets(e.detail),
+        })),
+      }
       : undefined;
   }
 }
@@ -113,11 +114,13 @@ const AUTH_COOLDOWN_MS = 300_000; // 5 minutes per key
 const QUOTA_COOLDOWN_MS = 45_000; // 45 seconds per (key, model)
 const NOT_FOUND_COOLDOWN_MS = 1_800_000; // 30 minutes per (key, model)
 
-// Per-key and per-(key,model) circuit breaker
+// Per-key and per-(key,model) circuit breaker + ULTRA_HIGH capability cache
 const cooldownUntil = new Map<string, number>();
+const ultraHighUnsupportedModels = new Set<string>();
 
 export function clearProviderCooldowns() {
   cooldownUntil.clear();
+  ultraHighUnsupportedModels.clear();
 }
 
 function isCoolingDown(id: string): boolean {
@@ -264,28 +267,49 @@ async function runGeminiGenerateContent(
   includeParentEnglish: boolean,
   timeoutMs: number
 ): Promise<RawExtractionResult> {
-  const res = await callGeminiNativeRest({
-    apiKey,
-    model,
-    timeoutMs,
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          { inlineData: { data: base64Image, mimeType } },
-          { text: buildGroundedPrompt(includeParentEnglish) },
-        ],
-      },
-    ],
-    generationConfig: {
-      temperature: 0,
+  const isLegacyGemini25 = model.startsWith('gemini-2.5');
+  const tryPerPartUltraHigh = !isLegacyGemini25 && !ultraHighUnsupportedModels.has(model);
+
+  const invoke = (useUltraHighPart: boolean) => {
+    const imagePart: Record<string, unknown> = {
+      inlineData: { data: base64Image, mimeType },
+      ...(useUltraHighPart
+        ? { mediaResolution: { level: 'MEDIA_RESOLUTION_ULTRA_HIGH' } }
+        : {}),
+    };
+    const generationConfig: Record<string, unknown> = {
+      ...(isLegacyGemini25 ? { temperature: 0 } : {}),
       maxOutputTokens: MAX_OUTPUT_TOKENS,
       responseMimeType: 'application/json',
       responseSchema: buildVisionSchema(includeParentEnglish),
-      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+      ...(useUltraHighPart ? {} : { mediaResolution: 'MEDIA_RESOLUTION_HIGH' }),
       thinkingConfig: buildThinkingConfig(model, deepMode),
-    },
-  });
+    };
+
+    return callGeminiNativeRest({
+      apiKey,
+      model,
+      timeoutMs,
+      contents: [
+        {
+          role: 'user',
+          parts: [imagePart, { text: buildGroundedPrompt(includeParentEnglish) }],
+        },
+      ],
+      generationConfig,
+    });
+  };
+
+  let res = await invoke(tryPerPartUltraHigh);
+  if (
+    !res.ok &&
+    tryPerPartUltraHigh &&
+    res.status === 400 &&
+    /media|ultra_high|level|unknown name|invalid_argument/i.test(res.errorMessage || '')
+  ) {
+    ultraHighUnsupportedModels.add(model);
+    res = await invoke(false);
+  }
 
   if (!res.ok) {
     const err = new Error(res.errorMessage || `Gemini HTTP ${res.status}`) as Error & {
@@ -504,6 +528,145 @@ function addUnique(list: string[], value: string) {
   }
 }
 
+const VALID_ID_BY_TYPE: Record<ExtractedPersonData['documentType'], readonly number[]> = {
+  NID: [10, 13, 17],
+  BIRTH_CERT_DIGITAL: [17, 13],
+  BIRTH_CERT_OLD: [17, 13],
+  UNKNOWN: [17, 13, 10],
+};
+
+function needsSarvamAccuracyEscalation(data: ExtractedPersonData): boolean {
+  const hasBanglaName = /[\u0980-\u09FF]/.test(data.banglaName);
+  const oldBrcIssue =
+    data.documentType === 'BIRTH_CERT_OLD' &&
+    (data.warnings.length > 0 ||
+      (data.boxedDigitsSpaced ?? '').includes('?') ||
+      !hasBanglaName ||
+      data.idNumber.length !== 17);
+  return oldBrcIssue || !hasBanglaName;
+}
+
+function scoreExtractionConfidence(data: ExtractedPersonData): number {
+  let score = 0;
+  const validLens = VALID_ID_BY_TYPE[data.documentType] ?? VALID_ID_BY_TYPE.UNKNOWN;
+  if (validLens.includes(data.idNumber.length)) score += 30;
+  if (data.brcSegments?.yearOk === true) score += 20;
+  if (data.brcSegments?.isBegampurCode) score += 10;
+  if (/[\u0980-\u09FF]/.test(data.banglaName)) score += 15;
+  if (/[\u0980-\u09FF]/.test(data.fatherNameBangla)) score += 10;
+  if (/[\u0980-\u09FF]/.test(data.motherNameBangla)) score += 10;
+  if (data.englishName) score += 5;
+  score -= data.warnings.length * 12;
+  return score;
+}
+
+async function refineBidirectionalNamesWithSarvam(
+  raw: RawExtractionResult,
+  options: {
+    includeParentEnglish: boolean;
+    remainingMs: number;
+  }
+): Promise<RawExtractionResult> {
+  if (!hasSarvamApiKey() || options.remainingMs < 3_500) {
+    return raw;
+  }
+
+  const jobs: Array<{
+    field:
+    | 'englishName'
+    | 'fatherNameEnglish'
+    | 'motherNameEnglish'
+    | 'banglaName'
+    | 'fatherNameBangla'
+    | 'motherNameBangla';
+    flagField:
+    | 'isEnglishNameGenerated'
+    | 'isFatherEnglishGenerated'
+    | 'isMotherEnglishGenerated'
+    | 'isBanglaNameGenerated'
+    | 'isFatherBanglaGenerated'
+    | 'isMotherBanglaGenerated';
+    source: string;
+    direction: 'bn-to-en' | 'en-to-bn';
+  }> = [];
+
+  if (!raw.englishName && raw.banglaName) {
+    jobs.push({
+      field: 'englishName',
+      flagField: 'isEnglishNameGenerated',
+      source: raw.banglaName,
+      direction: 'bn-to-en',
+    });
+  }
+  if (options.includeParentEnglish) {
+    if (!raw.fatherNameEnglish && raw.fatherNameBangla) {
+      jobs.push({
+        field: 'fatherNameEnglish',
+        flagField: 'isFatherEnglishGenerated',
+        source: raw.fatherNameBangla,
+        direction: 'bn-to-en',
+      });
+    }
+    if (!raw.motherNameEnglish && raw.motherNameBangla) {
+      jobs.push({
+        field: 'motherNameEnglish',
+        flagField: 'isMotherEnglishGenerated',
+        source: raw.motherNameBangla,
+        direction: 'bn-to-en',
+      });
+    }
+  }
+  if (!raw.banglaName && raw.englishName) {
+    jobs.push({
+      field: 'banglaName',
+      flagField: 'isBanglaNameGenerated',
+      source: raw.englishName,
+      direction: 'en-to-bn',
+    });
+  }
+  if (!raw.fatherNameBangla && raw.fatherNameEnglish) {
+    jobs.push({
+      field: 'fatherNameBangla',
+      flagField: 'isFatherBanglaGenerated',
+      source: raw.fatherNameEnglish,
+      direction: 'en-to-bn',
+    });
+  }
+  if (!raw.motherNameBangla && raw.motherNameEnglish) {
+    jobs.push({
+      field: 'motherNameBangla',
+      flagField: 'isMotherBanglaGenerated',
+      source: raw.motherNameEnglish,
+      direction: 'en-to-bn',
+    });
+  }
+
+  if (jobs.length === 0) return raw;
+
+  const updated = { ...raw };
+  const capMs = Math.min(3_500, options.remainingMs - 500);
+  if (capMs < 800) return raw;
+
+  await Promise.all(
+    jobs.map(async (job) => {
+      try {
+        const translated = await transliterateWithSarvam(job.source, job.direction, {
+          timeoutMs: capMs,
+        });
+        if (translated) {
+          (updated[job.field] as string) =
+            job.direction === 'bn-to-en' ? translated.toUpperCase() : translated;
+          (updated[job.flagField] as boolean) = true;
+        }
+      } catch {
+        // Non-blocking: local normalizeExtractedData transliteration handles fallback
+      }
+    })
+  );
+
+  return updated;
+}
+
 export async function extractBdDocumentWithAi(
   base64Image: string,
   mimeType: 'image/jpeg' | 'image/png' | 'image/webp',
@@ -562,15 +725,16 @@ export async function extractBdDocumentWithAi(
       const sarvamRes = await extractWithSarvamVision(base64Image, mimeType, {
         includeParentEnglish,
         timeoutMs: CASCADE_DEADLINE_MS,
+        ...(deepMode ? { mode: 'accurate' as const, preferDocAi: true } : {}),
       });
 
       const raw =
         sarvamRes.extracted ??
         (sarvamRes.rawText.trim()
           ? await structureOcrTextWithSarvam(sarvamRes.rawText, {
-              includeParentEnglish,
-              timeoutMs: Math.max(remainingBudget(), 2_500),
-            })
+            includeParentEnglish,
+            timeoutMs: Math.max(remainingBudget(), 2_500),
+          })
           : null);
 
       if (!raw) {
@@ -769,7 +933,11 @@ export async function extractBdDocumentWithAi(
             includeParentEnglish,
             attemptTimeoutMs
           );
-          const normalized = normalizeExtractedData(raw, {
+          const refinedRaw = await refineBidirectionalNamesWithSarvam(raw, {
+            includeParentEnglish,
+            remainingMs: remainingBudget(),
+          });
+          const normalized = normalizeExtractedData(refinedRaw, {
             padZero,
             includeParentEnglish,
           });
@@ -784,16 +952,72 @@ export async function extractBdDocumentWithAi(
             );
           }
 
+          let finalData = normalized;
+          let finalProvider: 'gemini' | 'sarvam' = 'gemini';
+          let finalModel: string = model;
+          let finalKeyIndex = keyIndex + 1;
+          let finalFallback = keyIndex > 0 || model !== models[0];
+
+          // Automatic accuracy escalation to Sarvam docAi (bn-IN) when Old BRC/Bangla quality triggers fire
+          if (
+            sarvamAvailable &&
+            needsSarvamAccuracyEscalation(normalized) &&
+            remainingBudget() >= 7_000
+          ) {
+            addUnique(providersTried, 'sarvam');
+            const escalStart = Date.now();
+            try {
+              const escalRes = await extractWithSarvamVision(base64Image, mimeType, {
+                includeParentEnglish,
+                timeoutMs: remainingBudget(),
+                mode: 'accurate',
+                preferDocAi: true,
+              });
+              const escalRaw =
+                escalRes.extracted ??
+                (escalRes.rawText.trim()
+                  ? await structureOcrTextWithSarvam(escalRes.rawText, {
+                    includeParentEnglish,
+                    timeoutMs: Math.max(remainingBudget(), 2_000),
+                  })
+                  : null);
+              if (escalRaw) {
+                const escalNormalized = normalizeExtractedData(escalRaw, {
+                  padZero,
+                  includeParentEnglish,
+                });
+                if (
+                  !isCoreEmpty(escalNormalized) &&
+                  scoreExtractionConfidence(escalNormalized) > scoreExtractionConfidence(normalized)
+                ) {
+                  finalData = escalNormalized;
+                  finalProvider = 'sarvam';
+                  finalModel = escalRes.modelUsed;
+                  finalKeyIndex = 0;
+                  finalFallback = true;
+                }
+              }
+            } catch (escalErr) {
+              const escalInfo = classifyProviderError(escalErr);
+              errors.push({
+                provider: 'sarvam',
+                httpStatus: escalInfo.status,
+                detail: `escalation: ${escalInfo.detail}`,
+                latencyMs: Date.now() - escalStart,
+              });
+            }
+          }
+
           return {
-            data: normalized,
+            data: finalData,
             meta: {
               elapsedMs: Date.now() - t0,
-              providerUsed: 'gemini',
-              modelUsed: model,
-              keyIndexUsed: keyIndex + 1,
+              providerUsed: finalProvider,
+              modelUsed: finalModel,
+              keyIndexUsed: finalKeyIndex,
               deepScan: deepMode,
               includeParentEnglish,
-              fallbackUsed: keyIndex > 0 || model !== models[0],
+              fallbackUsed: finalFallback,
               debugInfo: buildDebugInfo(),
             },
           };
@@ -850,14 +1074,15 @@ export async function extractBdDocumentWithAi(
       const sarvamRes = await extractWithSarvamVision(base64Image, mimeType, {
         includeParentEnglish,
         timeoutMs: sarvamTimeoutMs,
+        ...(deepMode ? { mode: 'accurate' as const, preferDocAi: true } : {}),
       });
       const raw =
         sarvamRes.extracted ??
         (sarvamRes.rawText.trim()
           ? await structureOcrTextWithSarvam(sarvamRes.rawText, {
-              includeParentEnglish,
-              timeoutMs: Math.max(remainingBudget(), 2_500),
-            })
+            includeParentEnglish,
+            timeoutMs: Math.max(remainingBudget(), 2_500),
+          })
           : null);
 
       if (raw) {

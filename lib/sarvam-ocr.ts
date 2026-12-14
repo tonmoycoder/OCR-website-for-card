@@ -126,8 +126,6 @@ export async function structureOcrTextWithSarvam(
         model: 'sarvam-105b',
         temperature: 0,
         max_tokens: 2048,
-        // Disable thinking tokens on sarvam-105b for deterministic low-latency JSON extraction
-        reasoning_effort: null as unknown as SarvamAI.ReasoningEffort,
         response_format: { type: 'json_object' },
         messages: [
           {
@@ -342,8 +340,9 @@ async function runSarvamDocAi(
 
 /**
  * Extracts Bangladeshi NID / Birth Certificate fields using Sarvam AI:
- * Uses fast synchronous V2 multimodal Vision (`glm5.3-flash` -> `gemma4`, ~2.2s–3.8s),
- * with automatic fallback to async `docAi.parse` (`bn-IN`) + `sarvam-105b` structuring.
+ * - When `preferDocAi` or `mode === 'accurate'`, prioritizes Sarvam Document Intelligence
+ *   (`docAi.parse` `bn-IN` -> `sarvam-105b`) and falls back to V2 multimodal Vision.
+ * - Otherwise tries fast synchronous V2 Vision (`glm5.3-flash` -> `gemma4`) with `docAi.parse` fallback.
  */
 export async function extractWithSarvamVision(
   base64Image: string,
@@ -352,16 +351,56 @@ export async function extractWithSarvamVision(
     includeParentEnglish?: boolean;
     timeoutMs?: number;
     language?: string;
+    mode?: 'fast' | 'accurate';
+    preferDocAi?: boolean;
   }
 ): Promise<SarvamOcrResult> {
   const apiKey = getSarvamApiKey();
   const includeParentEnglish = options?.includeParentEnglish ?? false;
   const timeoutMs = options?.timeoutMs ?? 15_000;
   const language = options?.language ?? 'bn-IN';
+  const preferDocAi = Boolean(options?.preferDocAi || options?.mode === 'accurate');
   const cleanBase64 = base64Image.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '');
 
   const client = new SarvamAIClient({ apiSubscriptionKey: apiKey });
   const t0 = Date.now();
+
+  if (preferDocAi) {
+    try {
+      return await runSarvamDocAi(
+        client,
+        apiKey,
+        cleanBase64,
+        mimeType,
+        language,
+        includeParentEnglish,
+        timeoutMs
+      );
+    } catch (docErr) {
+      const cleanErr = toSarvamError(docErr, apiKey);
+      if (cleanErr.status === 401 || cleanErr.status === 403) {
+        throw cleanErr;
+      }
+
+      const remaining = timeoutMs - (Date.now() - t0);
+      if (remaining >= 2_000) {
+        try {
+          return await runSarvamVisionChat(
+            client,
+            apiKey,
+            cleanBase64,
+            mimeType,
+            includeParentEnglish,
+            remaining
+          );
+        } catch (chatErr) {
+          throw toSarvamError(chatErr, apiKey);
+        }
+      }
+
+      throw cleanErr;
+    }
+  }
 
   try {
     return await runSarvamVisionChat(

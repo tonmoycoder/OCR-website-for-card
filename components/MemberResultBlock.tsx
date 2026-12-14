@@ -987,6 +987,22 @@ export function MemberResultBlock({
         </div>
       </div>
 
+      {/* Non-error Auto-Fixes Info Badge */}
+      {data.autoFixes && data.autoFixes.length > 0 && (
+        <div
+          data-testid="auto-fixes-banner"
+          className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-emerald-900 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-200"
+        >
+          <Sparkles
+            className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400"
+            aria-hidden="true"
+          />
+          <p className="font-bangla text-xs font-semibold leading-relaxed">
+            {data.autoFixes.join(' • ')}
+          </p>
+        </div>
+      )}
+
       {/* 4/8 Digit Mismatch Amber Alert + 1-Tap Fix */}
       {data.digit48Check?.hasMismatch && (
         <div

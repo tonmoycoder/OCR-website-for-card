@@ -1,8 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const { mockExtractWithSarvamVision, mockStructureOcrTextWithSarvam } = vi.hoisted(() => ({
+const {
+  mockExtractWithSarvamVision,
+  mockStructureOcrTextWithSarvam,
+  mockTransliterateWithSarvam,
+} = vi.hoisted(() => ({
   mockExtractWithSarvamVision: vi.fn(),
   mockStructureOcrTextWithSarvam: vi.fn(),
+  mockTransliterateWithSarvam: vi.fn(),
 }));
 
 vi.mock('../sarvam-ocr', async () => {
@@ -11,6 +16,7 @@ vi.mock('../sarvam-ocr', async () => {
     ...actual,
     extractWithSarvamVision: mockExtractWithSarvamVision,
     structureOcrTextWithSarvam: mockStructureOcrTextWithSarvam,
+    transliterateWithSarvam: mockTransliterateWithSarvam,
   };
 });
 
@@ -265,6 +271,7 @@ describe('lib/vision-engine.ts native REST cascades, cooldowns, Sarvam failover 
     fetchMock.mockReset();
     mockExtractWithSarvamVision.mockReset();
     mockStructureOcrTextWithSarvam.mockReset();
+    mockTransliterateWithSarvam.mockReset();
     vi.stubGlobal('fetch', fetchMock);
     process.env.GEMINI_API_KEY = 'AQ.test-key-placeholder';
   });
@@ -303,7 +310,7 @@ describe('lib/vision-engine.ts native REST cascades, cooldowns, Sarvam failover 
     ]);
   });
 
-  it('passes temperature 0, maxOutputTokens 4096, MEDIA_RESOLUTION_HIGH, and thinkingConfig to REST', async () => {
+  it('omits temperature on Gemini 3+ and sets per-part MEDIA_RESOLUTION_ULTRA_HIGH with 400 fallback to HIGH', async () => {
     fetchMock.mockImplementation(async () =>
       makeGeminiOkResponse({
         detectedScript: 'BILINGUAL',
@@ -331,22 +338,45 @@ describe('lib/vision-engine.ts native REST cascades, cooldowns, Sarvam failover 
       includeParentEnglish: false,
     });
     const compactBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
-    expect(compactBody.generationConfig.temperature).toBe(0);
+    expect(compactBody.generationConfig.temperature).toBeUndefined();
+    expect(compactBody.contents[0].parts[0].mediaResolution).toEqual({
+      level: 'MEDIA_RESOLUTION_ULTRA_HIGH',
+    });
+    expect(compactBody.generationConfig.mediaResolution).toBeUndefined();
     expect(compactBody.generationConfig.maxOutputTokens).toBe(4096);
-    expect(compactBody.generationConfig.mediaResolution).toBe('MEDIA_RESOLUTION_HIGH');
     expect(compactBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'MEDIUM' });
     expect(compactBody.generationConfig.responseSchema.required).not.toContain('fatherNameEnglish');
 
-    fetchMock.mockClear();
+    // Graceful HTTP 400 fallback on ULTRA_HIGH -> caches model fallback to MEDIA_RESOLUTION_HIGH
+    fetchMock.mockReset();
+    fetchMock
+      .mockImplementationOnce(async () =>
+        makeGeminiErrResponse(400, 'Unknown name "level" at mediaResolution: INVALID_ARGUMENT')
+      )
+      .mockImplementationOnce(async () =>
+        makeGeminiOkResponse({
+          documentType: 'NID',
+          banglaName: 'মোঃ টেস্ট নাম',
+          englishName: 'MD TEST NAME',
+          isEnglishNameGenerated: false,
+          fatherNameBangla: 'মোঃ পিতার নাম',
+          motherNameBangla: 'মোছাঃ মাতার নাম',
+          dob: '10/06/1971',
+          idNumber: '3751281308',
+        })
+      );
+
     await extractBdDocumentWithAi('AAAA', 'image/jpeg', {
       deepScan: true,
       includeParentEnglish: true,
     });
-    const deepFullBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
-    expect(deepFullBody.generationConfig.maxOutputTokens).toBe(4096);
-    expect(deepFullBody.generationConfig.mediaResolution).toBe('MEDIA_RESOLUTION_HIGH');
-    expect(deepFullBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
-    expect(deepFullBody.generationConfig.responseSchema.required).toContain('fatherNameEnglish');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const fallbackBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body));
+    expect(fallbackBody.contents[0].parts[0].mediaResolution).toBeUndefined();
+    expect(fallbackBody.generationConfig.mediaResolution).toBe('MEDIA_RESOLUTION_HIGH');
+    expect(fallbackBody.generationConfig.maxOutputTokens).toBe(4096);
+    expect(fallbackBody.generationConfig.thinkingConfig).toEqual({ thinkingLevel: 'HIGH' });
+    expect(fallbackBody.generationConfig.responseSchema.required).toContain('fatherNameEnglish');
   });
 
   it('recovers all 7 new grounding/Bangla-generated fields in parseGeminiJsonSafe even on truncated JSON', () => {
@@ -567,5 +597,68 @@ describe('lib/vision-engine.ts native REST cascades, cooldowns, Sarvam failover 
       statusCode: 502,
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('escalates low-confidence BIRTH_CERT_OLD to Sarvam docAi (preferDocAi: true) in auto mode', async () => {
+    process.env.SARVAM_API_KEY = 'sk_test_sarvam_placeholder';
+
+    // Gemini returns BIRTH_CERT_OLD with unclear ? and invalid 16-digit ID
+    fetchMock.mockImplementationOnce(async () =>
+      makeGeminiOkResponse({
+        detectedScript: 'BANGLA_ONLY',
+        documentType: 'BIRTH_CERT_OLD',
+        unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
+        banglaName: 'মোঃ টেস্ট নাম',
+        englishName: 'MD TEST NAME',
+        isEnglishNameGenerated: true,
+        fatherNameBangla: 'মোঃ পিতা',
+        motherNameBangla: 'মোছাঃ মাতা',
+        dob: '21/06/2014',
+        boxedDigitsSpaced: '২ ০ ১ ৪ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ? ৬ ২ ১',
+        idNumber: '2014181232313621',
+      })
+    );
+
+    mockExtractWithSarvamVision.mockResolvedValueOnce({
+      rawText: 'SARVAM DOCAI TEXT',
+      modelUsed: 'sarvam-vision-v1+sarvam-105b',
+      latencyMs: 900,
+      mode: 'hybrid',
+      extracted: {
+        detectedScript: 'BANGLA_ONLY',
+        rawIdDigitsOriginalScript: '২ ০ ১ ৪ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ২ ৬ ২ ১',
+        rawDobOriginalScript: '২১/০৬/২০১৪',
+        dobInWords: 'একুশ জুন দুই হাজার চৌদ্দ',
+        boxedDigitsSpaced: '২ ০ ১ ৪ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ২ ৬ ২ ১',
+        documentType: 'BIRTH_CERT_OLD',
+        unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
+        banglaName: 'মোঃ টেস্ট নাম',
+        englishName: 'MD TEST NAME',
+        isEnglishNameGenerated: true,
+        isBanglaNameGenerated: false,
+        fatherNameBangla: 'মোঃ পিতা',
+        isFatherBanglaGenerated: false,
+        fatherNameEnglish: '',
+        isFatherEnglishGenerated: false,
+        motherNameBangla: 'মোছাঃ মাতা',
+        isMotherBanglaGenerated: false,
+        motherNameEnglish: '',
+        isMotherEnglishGenerated: false,
+        dob: '21/06/2014',
+        idNumber: '20141812323132621',
+      },
+    });
+
+    const escalated = await extractBdDocumentWithAi('AAAA', 'image/jpeg', { provider: 'auto' });
+    expect(mockExtractWithSarvamVision).toHaveBeenCalledWith(
+      'AAAA',
+      'image/jpeg',
+      expect.objectContaining({ preferDocAi: true, mode: 'accurate' })
+    );
+    expect(escalated.meta.providerUsed).toBe('sarvam');
+    expect(escalated.meta.modelUsed).toBe('sarvam-vision-v1+sarvam-105b');
+    expect(escalated.meta.fallbackUsed).toBe(true);
+    expect(escalated.data.idNumber).toBe('20141812323132621');
+    expect(escalated.data.warnings).toEqual([]);
   });
 });

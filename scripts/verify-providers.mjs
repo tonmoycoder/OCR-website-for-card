@@ -35,12 +35,38 @@ async function probeGeminiKey(label, apiKey) {
     return [];
   }
 
+  const sampleDir = path.join(process.cwd(), 'test-fixtures');
+  const firstFixture = fs.existsSync(sampleDir)
+    ? fs
+        .readdirSync(sampleDir)
+        .find((f) => /\.(jpe?g|png|webp)$/i.test(f))
+    : null;
+  const sampleB64 = firstFixture
+    ? fs.readFileSync(path.join(sampleDir, firstFixture)).toString('base64')
+    : '';
+
   const results = [];
   for (const model of GEMINI_MODELS) {
     const start = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const isGemini3Plus = model.startsWith('gemini-3') || model.startsWith('gemini-4');
+
+    const parts = [];
+    if (isGemini3Plus && sampleB64) {
+      parts.push({
+        inlineData: { mimeType: 'image/jpeg', data: sampleB64 },
+        mediaResolution: { level: 'MEDIA_RESOLUTION_ULTRA_HIGH' },
+      });
+      parts.push({ text: 'Reply JSON {"status":"OK","banglaName":"..."}' });
+    } else {
+      parts.push({ text: 'Reply with OK' });
+    }
+
+    const generationConfig = isGemini3Plus
+      ? { maxOutputTokens: 128 }
+      : { temperature: 0, maxOutputTokens: 32 };
 
     try {
       const res = await fetch(url, {
@@ -50,8 +76,8 @@ async function probeGeminiKey(label, apiKey) {
           'x-goog-api-key': apiKey,
         },
         body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: 'Reply with OK' }] }],
-          generationConfig: { temperature: 0, maxOutputTokens: 32 },
+          contents: [{ role: 'user', parts }],
+          generationConfig,
         }),
         signal: controller.signal,
       });

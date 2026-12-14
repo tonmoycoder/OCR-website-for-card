@@ -102,7 +102,7 @@ export async function processImageForScan(
     const normalizedRotation = ((rotation % 360) + 360) % 360;
     const rotatedBox = getRotatedSize(loaded.width, loaded.height, normalizedRotation);
 
-    // Step 1: Draw EXIF-corrected rotated image with high-quality smoothing & subtle text-safe contrast lift
+    // Step 1: Draw EXIF-corrected rotated image with high-quality smoothing on clean white canvas (natural pixels, no distortion)
     const rotCanvas = document.createElement('canvas');
     rotCanvas.width = Math.round(rotatedBox.width);
     rotCanvas.height = Math.round(rotatedBox.height);
@@ -115,17 +115,11 @@ export async function processImageForScan(
     rotCtx.fillRect(0, 0, rotCanvas.width, rotCanvas.height);
     rotCtx.imageSmoothingEnabled = true;
     rotCtx.imageSmoothingQuality = 'high';
-    if ('filter' in rotCtx) {
-      rotCtx.filter = 'contrast(1.06) saturate(1.02)';
-    }
     rotCtx.save();
     rotCtx.translate(rotCanvas.width / 2, rotCanvas.height / 2);
     rotCtx.rotate((normalizedRotation * Math.PI) / 180);
     rotCtx.drawImage(loaded.source, -loaded.width / 2, -loaded.height / 2);
     rotCtx.restore();
-    if ('filter' in rotCtx) {
-      rotCtx.filter = 'none';
-    }
 
     // Step 2: Determine crop area on upright rotated image (keep full borders unless user cropped)
     const sx = cropArea ? Math.max(0, Math.round(cropArea.x)) : 0;

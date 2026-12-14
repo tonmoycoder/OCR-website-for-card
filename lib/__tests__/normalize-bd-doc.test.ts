@@ -357,7 +357,7 @@ describe('v3.1 Selective Parent English Dual-Mode (low-token vs full)', () => {
 
     const promptCompact = buildVisionPrompt(false);
     expect(promptCompact).toContain('Mother ("মাতা") is printed ABOVE Father ("পিতা")');
-    expect(promptCompact).toContain('Do NOT generate English names for Father or Mother');
+    expect(promptCompact).toContain('Do NOT generate fatherNameEnglish or motherNameEnglish');
 
     const result = normalizeExtractedData(
       {
@@ -535,8 +535,22 @@ describe('v5.0 bidirectional script generation & apply48MismatchFix', () => {
     expect(englishOnly.isMotherBanglaGenerated).toBe(true);
   });
 
-  it('apply48MismatchFix repairs dob and 17-digit idNumber without boxedDigitsSpaced overwriting the fix', () => {
-    const mismatched = normalizeExtractedData({
+  it('deterministically converts Bangla boxedDigitsSpaced to ASCII even when model idNumber has 4/8 error', () => {
+    const res = normalizeExtractedData({
+      documentType: 'BIRTH_CERT_OLD',
+      unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
+      banglaName: 'মোঃ টেস্ট নাম',
+      dob: '21/06/2014',
+      dobInWords: 'একুশ জুন দুই হাজার চৌদ্দ',
+      boxedDigitsSpaced: '২ ০ ১ ৪ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ২ ৬ ২ ১',
+      idNumber: '20181812323132621',
+    });
+    expect(res.idNumber).toBe('20141812323132621');
+    expect(res.warnings).toEqual([]);
+  });
+
+  it('auto-corrects exclusive 4 <-> 8 year swaps from dobInWords with autoFixes badge, while preserving non-4/8 manual warnings', () => {
+    const autoFixed = normalizeExtractedData({
       documentType: 'BIRTH_CERT_OLD',
       unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
       banglaName: 'মোঃ টেস্ট নাম',
@@ -546,10 +560,31 @@ describe('v5.0 bidirectional script generation & apply48MismatchFix', () => {
       motherNameBangla: 'মোছাঃ মাতা',
       dob: '21/06/2018',
       dobInWords: 'একুশ জুন দুই হাজার চৌদ্দ',
-      boxedDigitsSpaced: '2 0 1 8 1 8 1 2 3 2 3 1 3 2 6 2 1',
+      boxedDigitsSpaced: '২ ০ ১ ৮ ১ ৮ ১ ২ ৩ ২ ৩ ১ ৩ ২ ৬ ২ ১',
       idNumber: '20181812323132621',
     });
 
+    expect(autoFixed.dob).toBe('21/06/2014');
+    expect(autoFixed.idNumber).toBe('20141812323132621');
+    expect(autoFixed.autoFixes).toEqual([
+      'কথায় সাল (2014) মিলিয়ে ৪/৮ অটো-সংশোধন করা হয়েছে',
+    ]);
+    expect(autoFixed.digit48Check?.hasMismatch).toBe(false);
+    expect(autoFixed.brcSegments?.yearMatchesDob).toBe(true);
+    expect(autoFixed.warnings).toEqual([]);
+
+    // Non-4/8 mismatch (e.g. 2015 vs 2014) must NOT silently auto-mutate; keep manual 1-tap fix
+    const mismatched = normalizeExtractedData({
+      documentType: 'BIRTH_CERT_OLD',
+      unionName: '৫নং বেগমপুর ইউনিয়ন পরিষদ',
+      banglaName: 'মোঃ টেস্ট নাম',
+      dob: '21/06/2015',
+      dobInWords: 'একুশ জুন দুই হাজার চৌদ্দ',
+      boxedDigitsSpaced: '2 0 1 5 1 8 1 2 3 2 3 1 3 2 6 2 1',
+      idNumber: '20151812323132621',
+    });
+
+    expect(mismatched.autoFixes).toBeUndefined();
     expect(mismatched.digit48Check?.hasMismatch).toBe(true);
     expect(mismatched.digit48Check?.field).toBe('both');
     expect(mismatched.digit48Check?.suggestedDob).toBe('21/06/2014');

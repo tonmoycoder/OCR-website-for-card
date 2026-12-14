@@ -494,10 +494,73 @@ function is48DigitPairMismatch(a: string, b: string): boolean {
   return saw48Swap;
 }
 
+/**
+ * Returns true strictly when EVERY differing digit between equal-length strings `a` and `b`
+ * is a `4 <-> 8` swap (e.g., `2018` vs `2014`, `2008` vs `2004`).
+ */
+export function isExclusive48Swap(a: string, b: string): boolean {
+  if (!a || a.length !== b.length || a === b) return false;
+  let sawSwap = false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) {
+      const is48 = (a[i] === '4' && b[i] === '8') || (a[i] === '8' && b[i] === '4');
+      if (!is48) return false;
+      sawSwap = true;
+    }
+  }
+  return sawSwap;
+}
+
 function replaceDobYear(dob: string, year: string): string | undefined {
   const m = (dob || '').trim().match(/^(\d{1,2}\/\d{1,2}\/)(\d{4})$/);
   if (!m) return undefined;
   return `${m[1]}${year}`;
+}
+
+/**
+ * Automatically corrects DOB year and/or 17-digit BRC prefix when `dobInWords` is present
+ * and the mismatch is EXCLUSIVELY a `4 <-> 8` Bengali digit swap (`২০০৮/২০১৮` vs `2004/2014`).
+ */
+export function autoCorrect48UsingWords(params: {
+  dob: string;
+  dobInWords?: string;
+  idNumber: string;
+  documentType: DocumentType;
+}): { dob: string; idNumber: string; autoFixes: string[] } {
+  const wordsYear = params.dobInWords ? (extractYearFromWords(params.dobInWords) ?? '') : '';
+  if (!wordsYear) {
+    return { dob: params.dob, idNumber: params.idNumber, autoFixes: [] };
+  }
+
+  let nextDob = params.dob;
+  let nextIdNumber = params.idNumber;
+  let corrected = false;
+
+  const dobYear = /^\d{1,2}\/\d{1,2}\/(\d{4})$/.exec((params.dob || '').trim())?.[1] ?? '';
+  if (dobYear && isExclusive48Swap(dobYear, wordsYear)) {
+    const replaced = replaceDobYear(params.dob, wordsYear);
+    if (replaced) {
+      nextDob = replaced;
+      corrected = true;
+    }
+  }
+
+  const isBirthCert =
+    params.documentType === 'BIRTH_CERT_DIGITAL' ||
+    params.documentType === 'BIRTH_CERT_OLD';
+  const idDigits = convertOriginalScriptDigits(params.idNumber || '');
+  if (isBirthCert && idDigits.length === 17 && isExclusive48Swap(idDigits.slice(0, 4), wordsYear)) {
+    nextIdNumber = `${wordsYear}${idDigits.slice(4)}`;
+    corrected = true;
+  }
+
+  return {
+    dob: nextDob,
+    idNumber: nextIdNumber,
+    autoFixes: corrected
+      ? [`কথায় সাল (${wordsYear}) মিলিয়ে ৪/৮ অটো-সংশোধন করা হয়েছে`]
+      : [],
+  };
 }
 
 /**
